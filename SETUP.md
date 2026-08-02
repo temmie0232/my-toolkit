@@ -127,8 +127,9 @@ fi
 
 `claude/statusline.py`（Python 3 標準ライブラリのみ）を `~/.claude/statusline.py` に
 symlink し、`settings.json` に `statusLine` キーだけを冪等に足す。
-ステータスラインは 1 行で `ctx / 5h / 7d / モデル別週次リミット`（`ラベル: N% / 残り時間`）と
-`モデル・effort・コスト` を出す。使用率のグラデーション等は無効化した白黒表示。
+ステータスラインは 2 行で、上段に `ctx / モデル・effort・コスト`、下段に
+`5h / 7d / モデル別週次リミット`（`ラベル: N% / 残り時間`）を出す。
+使用率のグラデーション等は無効化した白黒表示。
 
 ```bash
 # symlink（スキルと同じく双方向同期。実体があればバックアップ）
@@ -161,6 +162,38 @@ PY
 > `~/.claude/.credentials.json` のトークンで叩いた結果を `/tmp` に 120 秒キャッシュして表示する
 > （取得はバックグラウンドの子プロセス、メインは非ブロッキング）。トークンや credentials は
 > **このリポジトリには含めない**。取れない環境では週次バーだけ静かに省略される。
+
+### 2d. Codex CLI ステータスライン（Codex を使う場合）
+
+`codex` がインストールされている場合は、`codex/config.toml.snippet` の `[tui]` にある
+`status_line` と `status_line_use_colors` だけを
+`${CODEX_HOME:-$HOME/.codex}/config.toml` の既存 `[tui]` テーブルへマージする。
+
+```toml
+[tui]
+status_line = [
+  "five-hour-limit",
+  "weekly-limit",
+  "context-remaining",
+  "model-with-reasoning",
+]
+status_line_use_colors = false
+```
+
+必ず次のルールで適用する:
+
+- `config.toml` または `[tui]` が無ければ作成する。
+- `config.toml` 全体のコピーや symlink はしない。モデル・sandbox・MCP・project など既存設定を保持する。
+- 対象キーが未設定なら追加し、同じ値ならスキップする。異なる値が既にある場合は上書きせずユーザーに確認する。
+- 変更前に既存ファイルを `config.toml.bak` へバックアップする（既存の `.bak` は上書きしない）。
+- 書き戻す前後に Codex 自身の設定読み込み、または Python 3.11 以降の `tomllib` で
+  TOML として parse できることを確認する。
+- `~/.codex/auth.json`、sessions、logs は読まない・コピーしない・リンクしない。
+
+これは Codex のネイティブ機能なので、Claude 版のような OAuth API 呼び出しやキャッシュ用子プロセスは不要。
+ChatGPT アカウントでログインしていると `5h N% left` / `weekly N% left` を表示し、利用枠情報が
+提供されない認証方式では該当項目だけ静かに省略される。Codex のフッターは 1 行のため、狭い端末でも
+残量が見えるよう利用枠 2 項目を先頭に置く。
 
 ---
 
@@ -251,9 +284,36 @@ echo "=== vimrc ==="; ls -la ~/.vimrc
 echo "=== bashrc ==="; grep -c ">>> my-toolkit" ~/.bashrc
 echo "=== statusline ==="; ls -la ~/.claude/statusline.py; grep -c '"statusLine"' ~/.claude/settings.json
 echo '{}' | python3 ~/.claude/statusline.py >/dev/null && echo "statusline: 空JSONでもエラー無し"
+echo "=== Codex statusline（Codex 利用時） ==="
+if command -v codex >/dev/null 2>&1; then
+  codex --version
+  if python3 -c 'import tomllib' >/dev/null 2>&1; then
+    python3 - <<'PY'
+import os, pathlib, tomllib
+p = pathlib.Path(os.environ.get("CODEX_HOME", pathlib.Path.home() / ".codex")) / "config.toml"
+if not p.is_file():
+    raise SystemExit("codex statusline: config.toml が無い")
+d = tomllib.loads(p.read_text(encoding="utf-8"))
+tui = d.get("tui", {})
+expected = ["five-hour-limit", "weekly-limit", "context-remaining", "model-with-reasoning"]
+if tui.get("status_line") == expected and tui.get("status_line_use_colors") is False:
+    print("codex statusline: OK（反映は新しい Codex セッションで確認）")
+elif "status_line" in tui or "status_line_use_colors" in tui:
+    print("codex statusline: 既存のカスタム設定を維持（必要なら /statusline で確認）")
+else:
+    raise SystemExit("codex statusline: 未設定")
+PY
+  else
+    echo "codex statusline: Python 3.11 未満のため TOML 検証をスキップ（/statusline で確認）"
+  fi
+else
+  echo "スキップ: codex は未インストール"
+fi
 echo "=== rtk ==="; command -v rtk && grep -c "rtk hook" ~/.claude/settings.json
 echo "=== playwright ==="; command -v playwright-mcp; ls ~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome 2>/dev/null | head -1
 ```
 
 最後に「何を入れて／リンクして／スキップしたか」をまとめて報告する。
 `~/.bashrc` を変更した場合は、新しいシェルを開くか `source ~/.bashrc` するようユーザーに伝える。
+Codex のステータスラインを変更した場合は、新しい Codex セッションを開くよう伝える。必要なら
+`/statusline` で現在の項目と順序、`/status` で利用枠の詳細を確認できる。
