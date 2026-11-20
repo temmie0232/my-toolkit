@@ -20,6 +20,7 @@ import hmac
 import json
 import os
 import re
+import base64
 import secrets
 import shutil
 import signal
@@ -315,6 +316,36 @@ def parse_chunk(data: bytes, meta: dict) -> list[dict]:
     return out
 
 
+def find_image(path: str, uid: str, n: int) -> tuple[str, bytes] | None:
+    """uuid が uid の行（user 発言か、途中で送った発言）の n 枚目の画像ブロックを取り出す"""
+    needle = f'"uuid":"{uid}"'.encode()
+    with open(path, "rb") as f:
+        for raw in f:
+            if needle not in raw:
+                continue
+            try:
+                o = json.loads(raw)
+            except ValueError:
+                continue
+            if o.get("uuid") != uid:
+                continue
+            if o.get("type") == "attachment":
+                c = (o.get("attachment") or {}).get("prompt")
+            else:
+                c = (o.get("message") or {}).get("content")
+            imgs = [b for b in (c if isinstance(c, list) else []) if isinstance(b, dict) and b.get("type") == "image"]
+            if n >= len(imgs):
+                return None
+            src = imgs[n].get("source") or {}
+            if src.get("type") != "base64" or src.get("media_type") not in IMAGE_TYPES:
+                return None
+            try:
+                return src["media_type"], base64.b64decode(src.get("data") or "", validate=True)
+            except (ValueError, TypeError):
+                return None
+    return None
+
+
 def load_transcript(path: str) -> dict:
     size = os.path.getsize(path)
     start = max(0, size - TAIL_BYTES)
@@ -459,8 +490,26 @@ def child_env() -> dict:
     return env
 
 
+IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+MAX_IMAGES = 5
+MAX_IMAGE_B64 = 7_000_000      # 1枚あたり（Base64 の文字数）
+MAX_SEND_BODY = 24_000_000
+
+
+def stdin_payload(text: str, images: list[dict] | None) -> bytes:
+    """画像がなければ文字だけ。あれば stream-json 入力の1行（画像ブロック＋本文）"""
+    if not images:
+        return text.encode("utf-8")
+    content: list[dict] = [{"type": "image", "source": {"type": "base64", "media_type": im["media_type"],
+                                                         "data": im["data"]}} for im in images]
+    if text:
+        content.append({"type": "text", "text": text})
+    line = json.dumps({"type": "user", "message": {"role": "user", "content": content}}, ensure_ascii=False)
+    return (line + "\n").encode("utf-8")
+
+
 class Run:
-    def __init__(self, key: str, args: list[str], cwd: str, text: str, model: str):
+    def __init__(self, key: str, args: list[str], cwd: str, text: str, model: str, images: list[dict] | None = None):
         self.key = self.sid = key
         self.text = text
         self.forked_to = ""
@@ -477,7 +526,7 @@ class Run:
         self.proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, start_new_session=True, env=child_env())
         try:
-            self.proc.stdin.write(text.encode("utf-8"))
+            self.proc.stdin.write(stdin_payload(text, images))
             self.proc.stdin.close()
         except OSError:
             pass
@@ -605,8 +654,9 @@ def running_ids() -> set[str]:
         return {k for k, r in runs.items() if r.state == "running"}
 
 
-def base_args(model: str, effort: str) -> list[str]:
-    a = [CLAUDE_BIN, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+def base_args(model: str, effort: str, images: bool = False) -> list[str]:
+    a = [CLAUDE_BIN, "-p"] + (["--input-format", "stream-json"] if images else []) + [
+        "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
     if model:
         a += ["--model", model]
     if effort:
@@ -624,24 +674,35 @@ class ApiError(Exception):
         self.code = code
 
 
-def check_opts(body: dict) -> tuple[str, str, str]:
+def check_opts(body: dict) -> tuple[str, str, str, list[dict]]:
     text = str(body.get("text") or "").strip()
     model = str(body.get("model") or "")
     effort = str(body.get("effort") or "")
-    if not text:
+    raw = body.get("images") or []
+    if not isinstance(raw, list) or len(raw) > MAX_IMAGES:
+        raise ApiError(400, f"画像は{MAX_IMAGES}枚まで")
+    images: list[dict] = []
+    for im in raw:
+        mt = str(im.get("media_type") or "") if isinstance(im, dict) else ""
+        data = im.get("data") if isinstance(im, dict) else None
+        if mt not in IMAGE_TYPES or not isinstance(data, str) or not data or len(data) > MAX_IMAGE_B64 \
+                or not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", data):
+            raise ApiError(400, "画像の形式がおかしい（png・jpeg・gif・webp、1枚 5MB まで）")
+        images.append({"media_type": mt, "data": data})
+    if not text and not images:
         raise ApiError(400, "指示が空")
     if len(text) > 200_000:
         raise ApiError(400, "指示が長すぎる")
     if model not in MODELS or effort not in EFFORTS:
         raise ApiError(400, "モデルか effort の指定がおかしい")
-    return text, model, effort
+    return text, model, effort, images
 
 
 def api_send(body: dict) -> dict:
     sid = str(body.get("sid") or "")
     if not UUID_RE.match(sid):
         raise ApiError(400, "セッション ID がおかしい")
-    text, model, effort = check_opts(body)
+    text, model, effort, images = check_opts(body)
     r = run_for(sid)
     if r and r.state == "running":
         raise ApiError(409, "まだ返答中")
@@ -657,8 +718,8 @@ def api_send(body: dict) -> dict:
     cwd = (live or {}).get("cwd") or file_meta(path).get("cwd") or str(HOME)
     if not os.path.isdir(cwd):
         cwd = str(HOME)
-    args = base_args(model, effort) + ["--resume", sid] + (["--fork-session"] if mode == "fork" else [])
-    run = Run(sid, args, cwd, text, model)
+    args = base_args(model, effort, bool(images)) + ["--resume", sid] + (["--fork-session"] if mode == "fork" else [])
+    run = Run(sid, args, cwd, text, model, images)
     with runs_lock:
         runs[sid] = run
     store.remember(sid, cwd=cwd)
@@ -666,16 +727,16 @@ def api_send(body: dict) -> dict:
 
 
 def api_new(body: dict) -> dict:
-    text, model, effort = check_opts(body)
+    text, model, effort, images = check_opts(body)
     cwd = os.path.realpath(os.path.expanduser(str(body.get("cwd") or "").strip() or str(HOME)))
     if not os.path.isdir(cwd):
         raise ApiError(400, f"フォルダが無い: {cwd}")
     name = str(body.get("name") or "").strip()[:80]
     sid = str(uuid.uuid4())
-    args = base_args(model, effort) + ["--session-id", sid] + (["--name", name] if name else [])
+    args = base_args(model, effort, bool(images)) + ["--session-id", sid] + (["--name", name] if name else [])
     store.remember(sid, cwd=cwd, name=name or None, created_by="ade")
     store.touch_folder(cwd)
-    run = Run(sid, args, cwd, text, model)
+    run = Run(sid, args, cwd, text, model, images)
     with runs_lock:
         runs[sid] = run
     return {"ok": True, "sid": sid}
@@ -1010,7 +1071,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        if "Cache-Control" not in (extra or {}):
+            self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "DENY")
@@ -1073,6 +1135,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"folders": folders(), "home": str(HOME)})
         if u.path == "/api/transcript":
             return self._transcript(q.get("sid", [""])[0])
+        if u.path == "/api/image":
+            return self._image(q.get("sid", [""])[0], q.get("id", [""])[0], q.get("n", ["0"])[0])
         if u.path == "/api/stream":
             return self._stream(q.get("sid", [""])[0], int(q.get("offset", ["0"])[0] or 0))
         return self._json(404, {"error": "無い"})
@@ -1084,6 +1148,18 @@ class Handler(BaseHTTPRequestHandler):
         if not p.is_file():
             return self._json(404, {"error": "無い"})
         self._send(200, p.read_bytes(), STATIC_TYPES[p.suffix])
+
+    def _image(self, sid: str, uid: str, n: str) -> None:
+        """会話ファイルの中の、ある発言の n 枚目の画像を返す"""
+        if not UUID_RE.match(sid) or not UUID_RE.match(uid) or not n.isdigit():
+            return self._json(400, {"error": "指定がおかしい"})
+        p = cs.transcript_path(sid)
+        if not p:
+            return self._json(404, {"error": "会話ファイルが見つからない"})
+        im = find_image(p, uid, int(n))
+        if not im:
+            return self._json(404, {"error": "画像が無い"})
+        self._send(200, im[1], im[0], {"Cache-Control": "private, max-age=3600"})
 
     def _transcript(self, sid: str) -> None:
         if not UUID_RE.match(sid):
@@ -1156,8 +1232,9 @@ class Handler(BaseHTTPRequestHandler):
                     and self.headers.get("Content-Type", "").startswith("application/json")):
                 return self._deny()
             n = int(self.headers.get("Content-Length") or 0)
-            if n > 1_000_000:
-                return self._json(413, {"error": "大きすぎる"})
+            limit = MAX_SEND_BODY if urlparse(self.path).path in ("/api/send", "/api/new") else 1_000_000
+            if n > limit:
+                return self._json(413, {"error": "大きすぎる（画像は小さくして）"})
             body = json.loads(self.rfile.read(n) or b"{}")
             if not isinstance(body, dict):
                 raise ApiError(400, "形がおかしい")

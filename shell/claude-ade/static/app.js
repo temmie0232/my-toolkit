@@ -17,6 +17,7 @@ const S = {
   entries: [], offset: 0, meta: {}, truncated: false,
   run: null,           // 選んでいるセッションの返答の様子
   pending: null,       // 返答が会話ファイルに載るまで残す途中の文
+  attachBy: {},        // sid -> 入力欄に貼った画像 [{media_type, data, url}]
   optimistic: null,    // 送った直後の自分の発言（会話ファイルに載るまで仮に出す）
   es: null, esFails: 0,
   q: "",
@@ -634,7 +635,7 @@ function renderLog(forceBottom) {
       const from = e.from ? `<span class="from" title="送り先の名前: ${esc(e.from)}">${esc(displayOf(e.from))} から届いた依頼</span>` : "";
       const note = e.mid ? "作業の途中で送った · " : "";
       const pinText = (e.from ? `${displayOf(e.from)} から: ` : "") + (e.text || (e.images ? `画像 ${e.images} 枚` : ""));
-      html += `<div class="msg user ${e.from ? "xmsg" : ""}" data-pin="${esc(pinText.slice(0, 400))}"><div class="ubox">${from}${esc(e.text)}${e.images ? `<span class="imgs">画像 ${e.images} 枚</span>` : ""}</div><div class="when">${esc(note + hm(e.ts))}</div></div>`;
+      html += `<div class="msg user ${e.from ? "xmsg" : ""}" data-pin="${esc(pinText.slice(0, 400))}"><div class="ubox">${from}${esc(e.text)}${e.images ? thumbs(e.id, e.images) : ""}</div><div class="when">${esc(note + hm(e.ts))}</div></div>`;
     } else if (e.k === "command") {
       html += `<div class="command"><span>${esc(e.text)}</span></div>`;
     } else if (e.k === "divider") {
@@ -684,7 +685,7 @@ function renderLive() {
   const stick = nearBottom();
   let html = "";
   if (S.optimistic) {
-    html += `<div class="msg user"><div class="ubox">${esc(S.optimistic.text)}</div><div class="when">送信中</div></div>`;
+    html += `<div class="msg user"><div class="ubox">${esc(S.optimistic.text)}${(S.optimistic.images || []).length ? localThumbs(S.optimistic.images) : ""}</div><div class="when">送信中</div></div>`;
   }
   const r = S.run;
   const running = r && r.state === "running";
@@ -717,6 +718,128 @@ function tick() {
   if (changed) renderLive();
 }
 
+// ---------------------------------------------------------------- 画像（貼り付け・拡大）
+
+const IMG_OK = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const ATTACH_MAX = 5;
+const IMG_B64_MAX = 6_500_000;
+
+const attached = () => S.attachBy[S.sel] || [];
+
+function thumbs(id, n) {
+  const sid = encodeURIComponent(S.sel);
+  let h = "";
+  for (let i = 0; i < n; i++) h += `<img class="uimg" loading="lazy" alt="画像 ${i + 1}" src="/api/image?sid=${sid}&id=${encodeURIComponent(id)}&n=${i}">`;
+  return `<div class="uimgs">${h}</div>`;
+}
+
+function localThumbs(urls) {
+  return `<div class="uimgs">${urls.map((u, i) => `<img class="uimg" alt="画像 ${i + 1}" src="${esc(u)}">`).join("")}</div>`;
+}
+
+function renderAttach() {
+  const box = $("#attach");
+  const list = attached();
+  box.hidden = !list.length;
+  box.innerHTML = list.map((a, i) => `<div class="att"><img alt="画像 ${i + 1}" src="${esc(a.url)}"><button type="button" data-rm="${i}" aria-label="外す" title="外す">×</button></div>`).join("");
+  updateComposer();
+}
+
+function fileToDataUrl(f) {
+  return new Promise((ok, ng) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = ng; r.readAsDataURL(f); });
+}
+
+// 大きい画像は縮める（長辺 2000px・JPEG）。API の上限と送信サイズを超えないように
+async function prepImage(file) {
+  let url = await fileToDataUrl(file);
+  const img = await new Promise((ok, ng) => { const i = new Image(); i.onload = () => ok(i); i.onerror = ng; i.src = url; });
+  const long = Math.max(img.naturalWidth, img.naturalHeight);
+  let type = file.type;
+  if (long > 2000 || file.size > 1_500_000 || !IMG_OK.has(type)) {
+    for (const edge of [2000, 1400, 900]) {
+      const k = Math.min(1, edge / long);
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.round(img.naturalWidth * k));
+      c.height = Math.max(1, Math.round(img.naturalHeight * k));
+      const g = c.getContext("2d");
+      g.fillStyle = "#fff";
+      g.fillRect(0, 0, c.width, c.height);
+      g.drawImage(img, 0, 0, c.width, c.height);
+      url = c.toDataURL("image/jpeg", 0.88);
+      type = "image/jpeg";
+      if (url.length < IMG_B64_MAX) break;
+    }
+  }
+  const m = /^data:([^;]+);base64,(.+)$/.exec(url);
+  if (!m || m[2].length > IMG_B64_MAX) throw new Error("too big");
+  return { media_type: m[1], data: m[2], url };
+}
+
+async function addImages(files) {
+  if (!S.sel || composerState().off) return;
+  const sid = S.sel;
+  const imgs = files.filter((f) => f.type.startsWith("image/"));
+  if (!imgs.length) return;
+  for (const f of imgs) {
+    if ((S.attachBy[sid] || []).length >= ATTACH_MAX) { toast(`画像は${ATTACH_MAX}枚まで`); break; }
+    try {
+      const a = await prepImage(f);
+      (S.attachBy[sid] ||= []).push(a);
+    } catch { toast("この画像は読み込めなかった"); }
+  }
+  if (S.sel === sid) renderAttach();
+}
+
+function openLightbox(src) {
+  const lb = $("#lightbox");
+  lb.querySelector("img").src = src;
+  lb.hidden = false;
+}
+function closeLightbox() {
+  const lb = $("#lightbox");
+  lb.hidden = true;
+  lb.querySelector("img").removeAttribute("src");
+}
+
+function setupImages() {
+  const isInput = (t) => t === $("#input");
+  const editable = (t) => t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
+  document.addEventListener("paste", (e) => {
+    if (editable(e.target) && !isInput(e.target)) return;
+    const cd = e.clipboardData;
+    if (!cd) return;
+    const files = [...cd.items].filter((i) => i.kind === "file" && i.type.startsWith("image/")).map((i) => i.getAsFile()).filter(Boolean);
+    if (!files.length) return;
+    if (cd.getData("text/plain")) return; // 文字もあるときは文字を貼る（表計算のコピーなど）
+    e.preventDefault();
+    addImages(files);
+  });
+  const chat = $("#chat");
+  const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+  chat.addEventListener("dragover", (e) => { if (hasFiles(e)) { e.preventDefault(); $(".box").classList.add("drag"); } });
+  chat.addEventListener("dragleave", (e) => { if (!chat.contains(e.relatedTarget)) $(".box").classList.remove("drag"); });
+  chat.addEventListener("drop", (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    $(".box").classList.remove("drag");
+    addImages([...e.dataTransfer.files]);
+  });
+  $("#attach").addEventListener("click", (e) => {
+    const rm = e.target.closest("[data-rm]");
+    if (rm) { (S.attachBy[S.sel] || []).splice(+rm.dataset.rm, 1); renderAttach(); $("#input").focus(); return; }
+    const im = e.target.closest("img");
+    if (im) openLightbox(im.src);
+  });
+  for (const id of ["#log", "#live"]) {
+    $(id).addEventListener("click", (e) => { const im = e.target.closest("img.uimg"); if (im) openLightbox(im.src); });
+    $(id).addEventListener("error", (e) => {
+      const im = e.target;
+      if (im.matches && im.matches("img.uimg")) im.replaceWith(Object.assign(document.createElement("span"), { className: "uimg-miss", textContent: "画像（表示できない）" }));
+    }, true);
+  }
+  $("#lightbox").addEventListener("click", closeLightbox);
+}
+
 // ---------------------------------------------------------------- 入力欄
 
 function composerState() {
@@ -739,7 +862,7 @@ function updateComposer() {
   $("#input").disabled = c.off;
   $("#btn-send").hidden = c.running;
   $("#btn-stop").hidden = !c.running;
-  $("#btn-send").disabled = c.off || S.sending || !$("#input").value.trim();
+  $("#btn-send").disabled = c.off || S.sending || !($("#input").value.trim() || attached().length);
 }
 
 function autosize() {
@@ -761,19 +884,23 @@ function saveDraft() {
 
 async function send() {
   const text = $("#input").value.trim();
-  if (!text || !S.sel || S.sending) return;
+  const imgs = attached();
+  if ((!text && !imgs.length) || !S.sel || S.sending) return;
   const c = composerState();
   if (c.off || c.running) return;
   S.sending = true;
   updateComposer();
   try {
-    const r = await api("/api/send", { sid: S.sel, text, model: $("#model").value, effort: $("#effort").value });
+    const r = await api("/api/send", { sid: S.sel, text, model: $("#model").value, effort: $("#effort").value,
+                                       images: imgs.map(({ media_type, data }) => ({ media_type, data })) });
     $("#input").value = "";
+    delete S.attachBy[S.sel];
+    renderAttach();
     delete S.drafts[S.sel];
     LS.set("drafts", S.drafts);
     autosize();
     if (r.mode === "fork") toast("分岐した新しい会話として送った");
-    else { S.optimistic = { text, at: Date.now() }; renderLive(); toBottom(); }
+    else { S.optimistic = { text, images: imgs.map((i) => i.url), at: Date.now() }; renderLive(); toBottom(); }
   } catch (e) {
     toast(e.message);
   } finally {
@@ -809,7 +936,7 @@ function connect() {
     S.entries.push(...d.entries);
     if (S.entries.length > 1200) { S.entries = S.entries.slice(-1000); S.truncated = true; }
     if (S.pending && d.entries.some((e) => e.k === "say" && e.text.trim().startsWith(S.pending.text.trim().slice(0, 30)))) S.pending = null;
-    if (S.optimistic && d.entries.some((e) => e.k === "user" && e.text.trim() === S.optimistic.text.trim())) S.optimistic = null;
+    if (S.optimistic && d.entries.some((e) => e.k === "user" && e.text.trim() === S.optimistic.text.trim() && (e.images || 0) === (S.optimistic.images || []).length)) S.optimistic = null;
     renderLog();
     renderLive();
     renderHead();
@@ -861,6 +988,7 @@ async function select(sid, keepState) {
   renderHead();
   $("#input").value = S.drafts[sid] || "";
   autosize();
+  renderAttach();
   try {
     const r = await api(`/api/transcript?sid=${encodeURIComponent(sid)}`);
     if (S.sel !== sid) return;
@@ -1076,6 +1204,7 @@ function wire() {
       send();
     }
   });
+  setupImages();
   $("#btn-send").addEventListener("click", send);
   $("#btn-stop").addEventListener("click", stop);
   $("#model").value = LS.get("model", "");
@@ -1175,6 +1304,7 @@ function wire() {
   });
 
   document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("#lightbox").hidden) { closeLightbox(); return; }
     if (e.key === "Escape" && !$("#menu").hidden) { closeMenu(); return; }
     if (e.key === "Escape" && !$("#dlg-new").hidden) { closeNew(); return; }
     if (e.key === "Escape" && !$("#dlg-login").hidden) { closeLogin(); return; }

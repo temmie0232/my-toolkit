@@ -323,6 +323,31 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 .ubox .from { display: block; margin-bottom: 4px; font-size: 11.5px; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .msg.xmsg .ubox { border-style: dashed; }
 .ubox .imgs { display: block; margin-top: 6px; font-size: 12px; color: var(--muted); }
+.uimgs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.uimgs:first-child { margin-top: 0; }
+.uimg { display: block; max-width: 240px; max-height: 170px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); object-fit: contain; cursor: zoom-in; }
+.uimg:hover { border-color: color-mix(in srgb, var(--faint) 70%, var(--border)); }
+.uimg-miss { font-size: 12px; color: var(--muted); }
+
+/* 入力欄に貼った画像 */
+.attach { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 6px 8px 0; }
+.att { position: relative; width: 58px; height: 58px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); }
+.att img { display: block; width: 100%; height: 100%; border-radius: 7px; object-fit: cover; cursor: zoom-in; }
+.att button {
+  position: absolute; top: -6px; right: -6px; display: grid; place-items: center; width: 18px; height: 18px; padding: 0;
+  border: 1px solid var(--border); border-radius: 50%; background: var(--input-bg); color: var(--muted); font-size: 12px; line-height: 1;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .15);
+}
+.att button:hover { color: var(--strong); background: var(--widget); }
+.box.drag { border-color: var(--focus); box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus) 25%, transparent); }
+
+/* 画像の拡大 */
+.lightbox {
+  position: fixed; inset: 0; z-index: 70; display: grid; place-items: center; padding: 28px;
+  background: rgba(0, 0, 0, .74); cursor: zoom-out; animation: lb-in .12s ease-out;
+}
+.lightbox img { max-width: 100%; max-height: 100%; border-radius: 8px; background: #fff; box-shadow: 0 10px 40px rgba(0, 0, 0, .45); }
+@keyframes lb-in { from { opacity: 0; } }
 .when { font-size: 11px; color: var(--faint); margin: 5px 4px 0; font-variant-numeric: tabular-nums; text-align: right; }
 
 /* 返答とツール: 左の点を縦線でつなぐ */
