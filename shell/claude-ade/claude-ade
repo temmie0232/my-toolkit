@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# claude-ade: Claude Code のセッションを見て指示を送る画面を、（止まっていれば）起動して Chrome の窓で開く。
+#   claude-ade            起動して開く
+#   claude-ade stop       止める（返答中の claude も止まる）
+#   claude-ade restart    止めてから起動して開く
+#   claude-ade status     動いているか
+#   claude-ade url        開く URL を出すだけ（窓は開かない）
+# 環境変数: CLAUDE_ADE_PORT（既定 47800）・CLAUDE_ADE_DIR（既定 ~/.cache/claude-ade）・CLAUDE_ADE_CHROME
+set -euo pipefail
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+ROOT=$(dirname "$SELF")
+DIR=${CLAUDE_ADE_DIR:-$HOME/.cache/claude-ade}
+INFO=$DIR/server.json
+LOG=$DIR/server.log
+CHROME=${CLAUDE_ADE_CHROME:-"/mnt/c/Program Files/Google/Chrome/Application/chrome.exe"}
+
+field() { [[ -f $INFO ]] && python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get(sys.argv[2],""))' "$INFO" "$1" 2>/dev/null; }
+
+running() {
+  local pid port
+  pid=$(field pid) || return 1
+  port=$(field port) || return 1
+  [[ -n $pid && -n $port ]] && kill -0 "$pid" 2>/dev/null || return 1
+  [[ "$(curl -s --max-time 2 "http://127.0.0.1:$port/health" || true)" == "claude-ade" ]]
+}
+
+start() {
+  running && return 0
+  mkdir -p "$DIR"
+  chmod 700 "$DIR"
+  # 親の Claude Code から起動されても、子の claude が入れ子扱いにならないように変数を外す
+  env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_SESSION_ID -u CLAUDE_PID -u CLAUDE_EFFORT \
+      -u CLAUDE_CODE_MESSAGING_SOCKET -u CLAUDE_CODE_MESSAGING_TOKEN -u CLAUDE_CODE_CHILD_SESSION \
+      -u CLAUDE_CODE_CHILD_NOTES_DIR -u CLAUDE_CODE_SESSION_ATTENDED -u CLAUDE_CODE_EXECPATH -u AI_AGENT \
+      PATH="$HOME/.local/bin:$PATH" setsid python3 "$ROOT/server.py" >>"$LOG" 2>&1 </dev/null &
+  for _ in $(seq 1 50); do
+    running && return 0
+    sleep 0.1
+  done
+  echo "起動しなかった。ログ: $LOG" >&2
+  tail -5 "$LOG" >&2 || true
+  exit 1
+}
+
+stop() {
+  local pid
+  pid=$(field pid || true)
+  if [[ -z $pid ]] || ! kill -0 "$pid" 2>/dev/null; then
+    echo "動いていない"
+    return 0
+  fi
+  kill -TERM "$pid"
+  for _ in $(seq 1 50); do
+    kill -0 "$pid" 2>/dev/null || { echo "止めた"; return 0; }
+    sleep 0.1
+  done
+  echo "止まらなかった（pid $pid）" >&2
+  exit 1
+}
+
+url() { echo "http://127.0.0.1:$(field port)/?t=$(field token)"; }
+
+open_window() {
+  if [[ -x $CHROME ]]; then
+    "$CHROME" --app="$(url)" >/dev/null 2>&1 &
+    disown || true
+  else
+    echo "Chrome が見つからない（$CHROME）。次の URL を開いて:"
+    url
+  fi
+}
+
+case "${1:-open}" in
+  open) start; open_window ;;
+  stop) stop ;;
+  restart) stop; start; open_window ;;
+  status) if running; then echo "動いている: http://127.0.0.1:$(field port)（pid $(field pid)）"; else echo "動いていない"; fi ;;
+  url) start; url ;;
+  *) echo "使い方: claude-ade [open|stop|restart|status|url]" >&2; exit 2 ;;
+esac
