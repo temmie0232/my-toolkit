@@ -496,6 +496,35 @@ MAX_IMAGE_B64 = 7_000_000      # 1枚あたり（Base64 の文字数）
 MAX_SEND_BODY = 24_000_000
 
 
+# 返答中に積んだ次の指示（サーバー側に持つので、窓を閉じても流れる）。キーは次の送り先の会話 ID
+MAX_QUEUE = 20
+MAX_QUEUE_IMAGES = 40_000_000   # 待ちに積んだ画像の合計（Base64 の文字数）
+queue_lock = threading.RLock()
+queues: dict[str, list[dict]] = {}
+queue_notes: dict[str, str] = {}      # 自動で送れなかった理由
+
+
+def queue_view(sid: str) -> list[dict]:
+    with queue_lock:
+        return [{"id": it["id"], "text": it["text"][:300], "images": len(it["images"])} for it in queues.get(sid, [])]
+
+
+def queue_changed(sid: str) -> None:
+    """待ちが変わったことを、その会話の最新の返答（の表示）に伝える"""
+    r = run_for(sid)
+    if r:
+        r.version += 1
+    notify()
+
+
+def queue_rekey(src: str, dst: str) -> None:
+    with queue_lock:
+        if src in queues:
+            queues.setdefault(dst, [])[:0] = queues.pop(src)
+        if src in queue_notes:
+            queue_notes[dst] = queue_notes.pop(src)
+
+
 def stdin_payload(text: str, images: list[dict] | None) -> bytes:
     """画像がなければ文字だけ。あれば stream-json 入力の1行（画像ブロック＋本文）"""
     if not images:
@@ -561,6 +590,12 @@ class Run:
                               or f"claude が終了コード {code} で終わった")
         self.partial = ""
         self._bump()
+        if self.state == "done":
+            drain(self.sid)
+        elif queues.get(self.sid):
+            queue_notes[self.sid] = "止まったので、待ちの指示は送っていない" if self.state == "stopped" \
+                else "うまくいかなかったので、待ちの指示は送っていない"
+            self._bump()
 
     def _on(self, o: dict) -> None:
         t = o.get("type")
@@ -573,6 +608,7 @@ class Run:
                 self.sid = self.forked_to = sid
                 with runs_lock:
                     runs[sid] = self
+                queue_rekey(src, sid)
                 old = store.snapshot()["sessions"].get(src, {})
                 # 分岐先は元と同じ題名になるので、送った指示の1行目を名前にして見分ける
                 label = next((ln.strip() for ln in self.text.splitlines() if ln.strip()), "")[:60] or None
@@ -633,7 +669,8 @@ class Run:
     def brief(self) -> dict:
         return {"sid": self.sid, "key": self.key, "state": self.state, "activity": self.activity,
                 "partial": self.partial, "error": self.error, "started": self.started, "ended": self.ended,
-                "model": self.model, "forked_to": self.forked_to, "result": self.result, "version": self.version}
+                "model": self.model, "forked_to": self.forked_to, "result": self.result, "version": self.version,
+                "queue": queue_view(self.sid), "queue_note": queue_notes.get(self.sid, "")}
 
 
 def run_for(sid: str) -> Run | None:
@@ -698,14 +735,8 @@ def check_opts(body: dict) -> tuple[str, str, str, list[dict]]:
     return text, model, effort, images
 
 
-def api_send(body: dict) -> dict:
-    sid = str(body.get("sid") or "")
-    if not UUID_RE.match(sid):
-        raise ApiError(400, "セッション ID がおかしい")
-    text, model, effort, images = check_opts(body)
-    r = run_for(sid)
-    if r and r.state == "running":
-        raise ApiError(409, "まだ返答中")
+def start_send(sid: str, text: str, model: str, effort: str, images: list[dict]) -> str:
+    """会話 sid に指示を送り始める。戻り値は resume か fork"""
     path = cs.transcript_path(sid)
     if not path:
         raise ApiError(404, "会話ファイルが見つからない")
@@ -723,7 +754,79 @@ def api_send(body: dict) -> dict:
     with runs_lock:
         runs[sid] = run
     store.remember(sid, cwd=cwd)
+    return mode
+
+
+def drain(sid: str) -> None:
+    """待ちの先頭を送る。返答中なら何もしない。送れなかったら先頭に戻して理由を残す"""
+    with queue_lock:
+        q = queues.get(sid)
+        r = run_for(sid)
+        if not q or (r and r.state == "running"):
+            return
+        it = q.pop(0)
+        if not q:
+            queues.pop(sid, None)
+        queue_notes.pop(sid, None)
+        try:
+            start_send(sid, it["text"], it["model"], it["effort"], it["images"])
+        except ApiError as e:
+            queues.setdefault(sid, []).insert(0, it)
+            queue_notes[sid] = f"待ちの指示を送れなかった: {e}"
+        queue_changed(sid)
+
+
+def api_send(body: dict) -> dict:
+    sid = str(body.get("sid") or "")
+    if not UUID_RE.match(sid):
+        raise ApiError(400, "セッション ID がおかしい")
+    text, model, effort, images = check_opts(body)
+    with queue_lock:
+        r = run_for(sid)
+        if r and r.state == "running":
+            # 返答中は待ちに積む。分岐した返答なら分岐先の会話に続ける
+            key = r.sid
+            q = queues.setdefault(key, [])
+            if len(q) >= MAX_QUEUE:
+                raise ApiError(409, f"待ちは{MAX_QUEUE}件まで")
+            if sum(len(im["data"]) for it in q for im in it["images"]) + sum(len(im["data"]) for im in images) > MAX_QUEUE_IMAGES:
+                raise ApiError(409, "待ちの画像が多すぎる。先に流れるのを待って")
+            q.append({"id": uuid.uuid4().hex[:12], "text": text, "model": model, "effort": effort, "images": images})
+            queue_notes.pop(key, None)
+            queue_changed(key)
+            return {"ok": True, "queued": True, "queue": queue_view(key)}
+        mode = start_send(sid, text, model, effort, images)
     return {"ok": True, "mode": mode}
+
+
+def api_queue(body: dict) -> dict:
+    """待ちの操作: remove（1件消す）・clear（全部消す）・resume（止まっていた待ちを送り始める）"""
+    sid = str(body.get("sid") or "")
+    act = str(body.get("act") or "")
+    if not UUID_RE.match(sid):
+        raise ApiError(400, "セッション ID がおかしい")
+    with queue_lock:
+        r = run_for(sid)
+        key = r.sid if r else sid
+        if act == "remove":
+            iid = str(body.get("id") or "")
+            q = queues.get(key, [])
+            q[:] = [it for it in q if it["id"] != iid]
+            if not q:
+                queues.pop(key, None)
+                queue_notes.pop(key, None)
+        elif act == "clear":
+            queues.pop(key, None)
+            queue_notes.pop(key, None)
+        elif act == "resume":
+            if r and r.state == "running":
+                raise ApiError(409, "まだ返答中")
+            queue_changed(key)
+            drain(key)
+        else:
+            raise ApiError(400, "操作がおかしい")
+        queue_changed(key)
+        return {"ok": True, "queue": queue_view(key)}
 
 
 def api_new(body: dict) -> dict:
@@ -1241,7 +1344,8 @@ class Handler(BaseHTTPRequestHandler):
             route = {"/api/send": api_send, "/api/new": api_new, "/api/stop": api_stop,
                      "/api/rename": api_rename, "/api/login": api_login, "/api/login/code": api_login_code,
                      "/api/login/cancel": api_login_cancel, "/api/archive": api_archive,
-                     "/api/delete": api_delete, "/api/restore": api_restore}.get(urlparse(self.path).path)
+                     "/api/delete": api_delete, "/api/restore": api_restore,
+                     "/api/queue": api_queue}.get(urlparse(self.path).path)
             if not route:
                 return self._json(404, {"error": "無い"})
             res = route(body)

@@ -329,6 +329,25 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 .uimg:hover { border-color: color-mix(in srgb, var(--faint) 70%, var(--border)); }
 .uimg-miss { font-size: 12px; color: var(--muted); }
 
+.queue {
+  margin-bottom: 8px; padding: 4px 6px 4px 12px; border: 1px solid var(--border); border-radius: 12px;
+  background: var(--widget); font-size: 12.5px; color: var(--muted);
+}
+.q-head { display: flex; align-items: center; gap: 8px; min-height: 26px; }
+.q-head .q-title { font-weight: 600; color: var(--strong); }
+.q-head .q-note { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--amber); }
+.q-head .grow { flex: 1; }
+.q-btn { height: 22px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 12px; }
+.q-btn:hover { background: var(--hover); color: var(--strong); }
+.q-btn.primary { background: var(--accent); color: #fff; }
+.q-btn.primary:hover { background: var(--accent-hover); color: #fff; }
+.q-item { display: flex; align-items: center; gap: 8px; min-height: 26px; }
+.q-n { flex: none; width: 14px; text-align: right; color: var(--faint); font-variant-numeric: tabular-nums; }
+.q-t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.q-i { flex: none; color: var(--faint); font-size: 11.5px; }
+.q-x { flex: none; display: grid; place-items: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--faint); font-size: 14px; line-height: 1; }
+.q-x:hover { background: var(--hover); color: var(--strong); }
+
 /* 入力欄に貼った画像 */
 .attach { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 6px 8px 0; }
 .att { position: relative; width: 58px; height: 58px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); }

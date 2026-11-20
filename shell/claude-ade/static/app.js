@@ -840,6 +840,39 @@ function setupImages() {
   $("#lightbox").addEventListener("click", closeLightbox);
 }
 
+// ---------------------------------------------------------------- 指示のキュー
+
+function renderQueue() {
+  const box = $("#queue");
+  const run = S.run;
+  const q = (run && run.queue) || [];
+  box.hidden = !q.length;
+  if (!q.length) { box.innerHTML = ""; return; }
+  const running = run.state === "running";
+  const note = !running ? (run.queue_note || "") : "";
+  let h = `<div class="q-head"><span class="q-title">キュー ${q.length}件</span>`;
+  h += note ? `<span class="q-note" title="${esc(note)}">${esc(note)}</span>` : `<span class="grow"></span>`;
+  if (!running) h += `<button type="button" class="q-btn primary" data-q="resume">続きを送る</button>`;
+  h += `<button type="button" class="q-btn" data-q="clear">すべて消す</button></div>`;
+  q.forEach((it, i) => {
+    const first = (it.text.split("\n").find((l) => l.trim()) || "").trim();
+    const label = first || (it.images ? "（画像だけ）" : "");
+    h += `<div class="q-item"><span class="q-n">${i + 1}</span><span class="q-t" title="${esc(it.text)}">${esc(label)}</span>`
+      + (it.images && first ? `<span class="q-i">画像 ${it.images}</span>` : "")
+      + `<button type="button" class="q-x" data-q="remove" data-id="${esc(it.id)}" aria-label="消す" title="消す">×</button></div>`;
+  });
+  box.innerHTML = h;
+}
+
+async function queueAct(act, id) {
+  if (!S.sel) return;
+  try {
+    const r = await api("/api/queue", { sid: S.sel, act, id });
+    if (S.run) S.run.queue = r.queue;
+    renderQueue();
+  } catch (e) { toast(e.message); }
+}
+
 // ---------------------------------------------------------------- 入力欄
 
 function composerState() {
@@ -848,7 +881,7 @@ function composerState() {
   const running = S.run && S.run.state === "running";
   // 送れないときだけ入力欄の薄い字で短く知らせる
   if (job) return { off: true, hint: "読むだけ", running };
-  if (running) return { off: false, hint: "", running };
+  if (running) return { off: false, hint: "次の指示（Enter でキューに追加）", running };
   if (it && it.kind === "live" && it.status === "busy") return { off: true, hint: "作業中", running };
   return { off: false, hint: "", running };
 }
@@ -860,8 +893,11 @@ function updateComposer() {
   $("#input").placeholder = c.hint || INPUT_HINT;
   $(".box").classList.toggle("disabled", c.off);
   $("#input").disabled = c.off;
-  $("#btn-send").hidden = c.running;
+  $("#btn-send").hidden = false;
+  $("#btn-send").title = c.running ? "キューに追加（Enter）" : "送信（Enter）";
+  $("#btn-send").setAttribute("aria-label", c.running ? "キューに追加" : "送信");
   $("#btn-stop").hidden = !c.running;
+  renderQueue();
   $("#btn-send").disabled = c.off || S.sending || !($("#input").value.trim() || attached().length);
 }
 
@@ -887,7 +923,7 @@ async function send() {
   const imgs = attached();
   if ((!text && !imgs.length) || !S.sel || S.sending) return;
   const c = composerState();
-  if (c.off || c.running) return;
+  if (c.off) return;
   S.sending = true;
   updateComposer();
   try {
@@ -899,7 +935,8 @@ async function send() {
     delete S.drafts[S.sel];
     LS.set("drafts", S.drafts);
     autosize();
-    if (r.mode === "fork") toast("分岐した新しい会話として送った");
+    if (r.queued) { if (S.run) S.run.queue = r.queue; renderQueue(); }
+    else if (r.mode === "fork") toast("分岐した新しい会話として送った");
     else { S.optimistic = { text, images: imgs.map((i) => i.url), at: Date.now() }; renderLive(); toBottom(); }
   } catch (e) {
     toast(e.message);
@@ -965,6 +1002,7 @@ function onRun(r) {
   const stateChanged = !prev || prev.state !== r.state;
   S.run = r;
   if (r.state !== "running") S.optimistic = null;
+  renderQueue();
   renderLive();
   if (stateChanged) { renderLog(); renderHead(); updateComposer(); }
 }
@@ -1205,6 +1243,10 @@ function wire() {
     }
   });
   setupImages();
+  $("#queue").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-q]");
+    if (b) queueAct(b.dataset.q, b.dataset.id || "");
+  });
   $("#btn-send").addEventListener("click", send);
   $("#btn-stop").addEventListener("click", stop);
   $("#model").value = LS.get("model", "");
