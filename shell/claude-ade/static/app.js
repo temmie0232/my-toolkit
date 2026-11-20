@@ -20,7 +20,6 @@ const S = {
   attachBy: {},        // sid -> 入力欄に貼った画像 [{media_type, data, url}]
   optimistic: null,    // 送った直後の自分の発言（会話ファイルに載るまで仮に出す）
   es: null, esFails: 0,
-  q: "",
   seen: LS.get("seen", {}),
   shelved: LS.get("shelved", {}),  // sid -> 手でアーカイブした時刻。その後に動きがなければ Archive のまま
   kept: LS.get("kept", {}),        // sid -> 手で Active に戻した時刻。そこから12時間は Active
@@ -30,7 +29,9 @@ const S = {
   hidden: LS.get("hidden", {}),                  // 会話の sid（ジョブは "job:<id>"）-> 非表示にした時刻。その後に動きがあれば出てくる
   hiddenEntries: [],                             // 非表示にしてある行（設定の「非表示を見る」で出す。一覧の描き直しのたびに作る）
   grpRows: new Map(),                            // "セクション:プロジェクト" -> { name, rows }（フォルダごとの操作用）
-  grpClosed: new Set(LS.get("grpClosed", [])),  // 折りたたんだプロジェクト（"セクション:プロジェクト"）
+  grpClosed: new Set(LS.get("grpClosed", [])),
+  treeOpen: new Set(LS.get("treeOpen", [])),   // 手で開いた親子の木（会話の ID）
+  treeShut: new Set(LS.get("treeShut", [])),   // 手で畳んだ親子の木。どちらでもなければ、子が動いているときだけ開く  // 折りたたんだプロジェクト（"セクション:プロジェクト"）
   grpOpen: new Set(),                           // 「さらに N 件」で全部出しているプロジェクト（保存しない）
   per: LS.get("perGroup", 10),                  // プロジェクトごとに最初に出す件数
   qImgBad: new Set(),                           // サムネイルを取れなかった待ちの id（以降は「画像 N」の文字で出す）
@@ -57,7 +58,9 @@ function short(p) {
   if (!p) return "";
   return S.home && (p === S.home || p.startsWith(S.home + "/")) ? "~" + p.slice(S.home.length) : p;
 }
-const JOB_DOT = { working: "busy", running: "busy", blocked: "waiting", failed: "failed", done: "hollow", stopped: "hollow" };
+// 状態の色は3つだけ: オレンジ＝作業中（返答中・確認待ちも含む）、緑＝終わっていて未読、グレー＝終わっていて既読
+const WORKING = new Set(["busy", "run", "waiting"]);
+const JOB_WORKING = new Set(["working", "running", "blocked"]);
 // 一覧の Active は今の作業の中心だけ。作業中・確認待ち・返答中のもの、または最後の動きからこの時間以内のもの。それ以外は Archive
 const JOB_ACTIVE = new Set(["working", "running", "blocked"]);
 const FRESH_SEC = 12 * 3600;
@@ -99,6 +102,7 @@ function showTip(t) {
   const el = $("#tip");
   el.textContent = text;
   el.hidden = false;
+  el.style.left = "0px";   // 前の位置が右端寄りだと幅が狭く測れて、文が折り返されるので、測る前に左端へ戻す
   const r = t.getBoundingClientRect();
   const w = el.offsetWidth, h = el.offsetHeight;
   const x = Math.min(Math.max(8, r.left + r.width / 2 - w / 2), innerWidth - w - 8);
@@ -161,6 +165,7 @@ function setSideWidth(w, save = true) {
 }
 function setSideOpen(open) {
   $("#app").classList.toggle("side-closed", !open);
+  if (!open) closeTodoNote(false);   // サイドバーと一緒に、Todo のメモの吹き出しも閉じる
   $("#btn-side-open").hidden = open;
   LS.set("sideOpen", open);
 }
@@ -410,14 +415,17 @@ function buildItems() {
   const names = d.names || {};
   const runs = d.runs || {};
   const ours = new Set(Object.values(runs).filter((r) => r.state === "running").map((r) => r.sid));
+  const adePids = new Set(d.ade_pids || []);
   const items = new Map();
   for (const s of d.live) {
-    const mine = ours.has(s.sessionId);
+    // この画面の claude（返答中・待機中とも）は、ほかで開いているセッションではなくこの画面の会話として出す
+    const own = adePids.has(s.pid);
+    const mine = own || ours.has(s.sessionId);
     // 表示は人が読む名前（付けた名前 → /rename 等 → 自動の題名 → 最初の指示）。送り先の名前（derived）は最後の手段
     const display = names[s.sessionId] || (s.nameSource && s.nameSource !== "derived" ? s.name : "") || s.title || s.first || s.name;
     items.set(s.sessionId, {
-      sid: s.sessionId, kind: mine ? "recent" : "live", name: display, agent: s.name, title: s.title, pid: s.pid,
-      cwd: s.cwd, status: s.status, updated: s.updated, rss: s.rss, entry: s.entry,
+      sid: s.sessionId, kind: mine ? "recent" : "live", own, name: display, agent: s.name, title: s.title, pid: s.pid,
+      cwd: s.cwd, status: s.status, updated: s.updated, rss: s.rss, entry: s.entry, bg: s.kind === "bg",
       last_user: s.last_user, last_assistant: s.last_assistant,
     });
   }
@@ -436,7 +444,7 @@ function buildItems() {
   }
   for (const [sid, it] of items) {
     const r = runs[sid];
-    if (r && r.state === "running") { it.status = "run"; it.activity = r.activity; it.updated = Math.max(it.updated || 0, r.started); }
+    if (r && r.state === "running") { it.status = r.prompt ? "waiting" : "run"; it.activity = r.activity; it.updated = Math.max(it.updated || 0, r.started); }
     it.ade = (d.ade || []).includes(sid);
     // バックグラウンドのセッションは開いているセッションとジョブの両方に載る。一覧は1行にして、確認待ちだけジョブ側の情報を足す
     const jb = jobBySid.get(sid);
@@ -459,15 +467,42 @@ function buildItems() {
   return items;
 }
 
-function statusDot(st) {
-  return { busy: "busy", waiting: "waiting", run: "run", idle: "idle", failed: "failed", done: "hollow" }[st] || "idle";
+function dotClass(working, unread, asking = false) {
+  return working ? (asking ? "work asking" : "work") : unread ? "fresh" : "read";   // 確認待ちはオレンジの輪（真ん中が抜ける）
+}
+// 未読＝最後に開いたあとで動きがあった（開いている会話は既読）。初めて見たものは既読から始める
+function isUnread(key, updated) {
+  return !!key && key !== S.sel && !!S.seen[key] && (updated || 0) > S.seen[key] + 1;
 }
 
-function itemHTML(it, extra = "") {
-  const unread = it.sid !== S.sel && it.status !== "busy" && it.status !== "run" && S.seen[it.sid] && it.updated > S.seen[it.sid] + 1;
+// 子を持つ行の開閉の印。押すと開閉だけして、会話は開かない
+function twistHTML(sid, twist, n) {
+  if (!twist) return "";
+  return `<span class="twist ${twist}" data-twist="${esc(sid)}" data-tip="${twist === "open" ? "子を畳む" : `子を開く（${n}）`}"><svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M3.5 2 7 5 3.5 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`;
+}
+const depthStyle = (depth) => (depth ? ` data-d="${Math.min(depth, 4)}"` : "");  // 深さは CSS の [data-d] で（インラインの style は CSP で使えない）
+
+// 子の行の右端の小さな札。子セッション（別に動いている claude）とサブエージェント（会話の中の Agent）と分岐を見分ける
+const KIND_TAG = { session: ["セッション", "子セッション（別に動いている claude）"], sub: ["サブ", "サブエージェント（親の会話の中で動く Agent）"], fork: ["分岐", "ADE で分岐した会話"] };
+function kindTag(kind) {
+  const k = KIND_TAG[kind];
+  return k ? `<span class="kind-tag ${kind}" aria-label="${k[1]}">${k[0]}</span>` : "";
+}
+
+function itemHTML(it, extra = "", depth = 0, twist = "", n = 0, tkey = "") {
+  const working = WORKING.has(it.status);
+  const unread = !working && isUnread(it.sid, it.updated);
   // 一覧は題名だけ（マウスを載せても説明は出さない）
-  return `<button class="item ${it.sid === S.sel ? "active" : ""} ${unread ? "unread" : ""} ${extra}" data-sid="${esc(it.sid)}">
-    <span class="dot ${statusDot(it.status)}"></span><span class="item-name">${esc(it.name)}</span>${actsHTML(it)}
+  return `<button class="item ${it.sid === S.sel ? "active" : ""} ${unread ? "unread" : ""} ${twist ? "has-kids" : ""} ${extra}"${depthStyle(depth)} data-sid="${esc(it.sid)}">
+    ${twistHTML(tkey || it.sid, twist, n)}<span class="dot ${dotClass(working, unread, it.status === "waiting")}"></span><span class="item-name">${esc(it.name)}</span>${depth ? kindTag((S.data?.forks || {})[it.sid] ? "fork" : "session") : ""}${actsHTML(it)}
+  </button>`;
+}
+
+// サブエージェントの行。押すと中身を読める（読むだけ）
+function subHTML(a, depth) {
+  const tip = [a.type, a.model].filter(Boolean).join(" · ");
+  return `<button class="item child sub ${a.sel === S.sel ? "active" : ""}"${depthStyle(depth)} data-sid="${esc(a.sel)}" data-tip="${esc(tip ? `サブエージェント（${tip}）` : "サブエージェント")}">
+    <span class="dot ${dotClass(a.running, !a.running && isUnread(a.sel, a.updated))}"></span><span class="item-name">${esc(a.desc)}</span>${kindTag("sub")}
   </button>`;
 }
 
@@ -588,13 +623,15 @@ async function setArchived(sid, on) {
   const it = S.items.get(sid);
   if (!it) return;
   try {
-    if (it.kind === "live" && (on || it.manual)) {
+    // この画面の claude はアーカイブでプロセスも閉じる（VSCode でタブを閉じるのと同じ）
+    if ((it.kind === "live" || it.own) && (on || it.manual)) {
       await api("/api/archive", { sid, archived: on });
       const a = (S.data.archived = S.data.archived || {});
       if (on) a[sid] = it.pid; else delete a[sid];
     }
     const t = Date.now() / 1000;
-    if (on) { if (it.kind !== "live") S.shelved[sid] = t; delete S.kept[sid]; }
+    // この画面の claude は閉じるときに会話ファイルへ書く。Windows と WSL の時計のずれも見て少し先の時刻で覚える
+    if (on) { if (it.kind !== "live") S.shelved[sid] = t + (it.own ? 5 : 0); delete S.kept[sid]; }
     else { S.kept[sid] = t; delete S.shelved[sid]; }
     for (const m of [S.shelved, S.kept]) for (const k of Object.keys(m)) if (t - m[k] > 8 * 86400) delete m[k];
     LS.set("shelved", S.shelved);
@@ -604,10 +641,11 @@ async function setArchived(sid, on) {
   } catch (e) { toast(e.message); }
 }
 
-function jobHTML(j, child = true, acts = false) {
+function jobHTML(j, child = true, acts = false, depth = 0, twist = "", n = 0, tkey = "") {
   const sid = j.sessionId || "";
-  return `<button class="item ${child ? "child" : ""} ${sid && sid === S.sel ? "active" : ""}" data-sid="${esc(sid)}" data-job="${esc(j.id)}">
-    <span class="dot ${JOB_DOT[j.state] || "hollow"}"></span><span class="item-name">${esc(j.name)}</span>${acts ? actsMarkup([j.hidden ? ["show", "表示に戻す", ""] : ["hide", "非表示", ""]]) : ""}
+  const working = JOB_WORKING.has(j.state);
+  return `<button class="item ${child ? "child" : ""} ${twist ? "has-kids" : ""} ${sid && sid === S.sel ? "active" : ""}"${depthStyle(child ? depth || 1 : 0)} data-sid="${esc(sid)}" data-job="${esc(j.id)}">
+    ${twistHTML(tkey, twist, n)}<span class="dot ${dotClass(working, !working && isUnread(sid, j.updated), j.state === "blocked")}"></span><span class="item-name">${esc(j.name)}</span>${child ? kindTag("session") : ""}${acts ? actsMarkup([j.hidden ? ["show", "表示に戻す", ""] : ["hide", "非表示", ""]]) : ""}
   </button>`;
 }
 
@@ -641,8 +679,8 @@ function perGroup() {
   return n >= 3 && n <= 30 ? n : 10;
 }
 // 1つのセクションの中身をプロジェクトの見出しで分ける。entries は { t: 新しさ, p: プロジェクト, n: 数える行数, sids, html() }
-// 見出しの中は新しい順に最初の N 件だけ出す。検索中は全部出し、選んでいる会話は N 件の外でも隠さない
-function groupedHTML(secKey, entries, q, acts = false) {
+// 見出しの中は新しい順に最初の N 件だけ出し、選んでいる会話は N 件の外でも隠さない
+function groupedHTML(secKey, entries, acts = false) {
   const groups = new Map();
   for (const e of entries) {
     if (!groups.has(e.p.key)) groups.set(e.p.key, { p: e.p, t: 0, n: 0, rows: [] });
@@ -655,8 +693,8 @@ function groupedHTML(secKey, entries, q, acts = false) {
   let html = "";
   for (const g of [...groups.values()].sort((a, b) => b.t - a.t)) {
     const id = `${secKey}:${g.p.key}`;
-    const folded = !q && S.grpClosed.has(id);
-    const all = !!q || S.grpOpen.has(id);
+    const folded = S.grpClosed.has(id);
+    const all = S.grpOpen.has(id);
     let body = "";
     if (!folded) {
       g.rows.sort((a, b) => b.t - a.t);
@@ -664,7 +702,7 @@ function groupedHTML(secKey, entries, q, acts = false) {
       for (const e of shown) body += e.html();
       const rest = g.rows.length - shown.length;
       if (rest > 0) body += `<button type="button" class="more" data-more="${esc(id)}">さらに ${rest} 件</button>`;
-      else if (!q && S.grpOpen.has(id) && g.rows.length > lim) body += `<button type="button" class="more" data-more="${esc(id)}">少なく表示</button>`;
+      else if (S.grpOpen.has(id) && g.rows.length > lim) body += `<button type="button" class="more" data-more="${esc(id)}">少なく表示</button>`;
     }
     S.grpRows.set(id, { name: g.p.name, rows: g.rows });
     const gacts = acts ? actsMarkup([acts === "hidden" ? ["show", "表示に戻す", ""] : ["hide", "非表示", ""], ...(g.rows.some((e) => e.del.length) ? [["delete", "フォルダの会話を削除", " danger"]] : [])]).replace("item-acts", "grp-acts") : "";
@@ -686,7 +724,7 @@ function renderHidden() {
   const list = $("#hd-list");
   const top = list.scrollTop;
   const rows = S.hiddenEntries.slice().sort((a, b) => b.t - a.t);
-  list.innerHTML = groupedHTML("hidden", rows, "", "hidden") || `<div class="list-empty">非表示にした会話はない</div>`;
+  list.innerHTML = groupedHTML("hidden", rows, "hidden") || `<div class="list-empty">非表示にした会話はない</div>`;
   list.scrollTop = top;
 }
 function openHidden() {
@@ -706,91 +744,179 @@ function renderList() {
   S.home = S.data.home || S.home;
   const d = visibleData(S.data);
   S.items = buildItems();
-  const q = S.q.trim().toLowerCase();
-  const hit = (it) => !q || [it.name, it.agent, it.title, it.cwd, it.last_user, it.last_assistant].some((x) => String(x || "").toLowerCase().includes(q));
   // 初めて見るセッションは「今の時刻まで見た」ことにする（全部が未読にならないように）
   let seenChanged = false;
-  for (const it of S.items.values()) {
-    if (!S.seen[it.sid]) { S.seen[it.sid] = it.updated || 1; seenChanged = true; }
+  // 会話・ジョブ・サブエージェントは同じ S.seen で未読を数える（キーは会話 ID、サブエージェントは「親~a…」）
+  const seenAll = new Map();
+  for (const it of S.items.values()) seenAll.set(it.sid, it.updated || 0);
+  for (const j of d.jobs || []) if (j.sessionId && !seenAll.has(j.sessionId)) seenAll.set(j.sessionId, j.updated || 0);
+  for (const list of Object.values(d.subagents || {})) for (const a of list) seenAll.set(a.sel, a.updated || 0);
+  for (const [k, u] of seenAll) {
+    if (!S.seen[k]) { S.seen[k] = u || 1; seenChanged = true; }
   }
-  if (S.sel && S.items.get(S.sel)) { S.seen[S.sel] = Math.max(S.seen[S.sel] || 0, S.items.get(S.sel).updated || 0); seenChanged = true; }
+  if (S.sel && seenAll.has(S.sel)) { S.seen[S.sel] = Math.max(S.seen[S.sel] || 0, seenAll.get(S.sel) || 0); seenChanged = true; }
   if (seenChanged) LS.set("seen", S.seen);
 
   const order = [];
   let html = "";
   const all = [...S.items.values()];
-  // ADE から分岐した会話は、元の会話の下に字下げで並べる（分岐の分岐も一番上の元の下）
+  // 親子の木。子は「ADE で分岐した会話（元の会話の下）」「子セッション（claude --bg・team スキルで起動した会話の下）」
+  // 「サブエージェント（Agent ツールを使った会話の下）」。親の行の ▸ で開閉できる
   const forks = d.forks || {};
-  const branches = new Map();
-  const nested = new Set();
-  for (const it of all) {
+  const jp = d.job_parents || {};
+  const subsOf = d.subagents || {};
+  const byName = new Map(all.filter((it) => it.agent).map((it) => [it.agent, it]));
+  const parentOf = (it) => {
+    if (jp[it.sid] && jp[it.sid] !== it.sid && S.items.has(jp[it.sid])) return jp[it.sid];
     let root = forks[it.sid];
-    if (it.kind === "live" || !root || !S.items.has(root)) continue;
+    if (it.kind === "live" || !root || !S.items.has(root)) return "";
     for (let i = 0; i < 20 && forks[root] && S.items.has(forks[root]); i++) root = forks[root];
-    if (!branches.has(root)) branches.set(root, []);
-    branches.get(root).push(it);
-    nested.add(it.sid);
+    return root;
+  };
+  const pmap = new Map();
+  for (const it of all) { const p = parentOf(it); if (p) pmap.set(it.sid, p); }
+  for (const sid of [...pmap.keys()]) {  // 親子が輪になっていたら切る
+    let p = pmap.get(sid);
+    for (let i = 0; p && i < 20; i++) { if (p === sid) { pmap.delete(sid); break; } p = pmap.get(p); }
   }
+  const kidItems = new Map();
+  for (const [c, p] of pmap) { if (!kidItems.has(p)) kidItems.set(p, []); kidItems.get(p).push(S.items.get(c)); }
+  const nested = new Set(pmap.keys());
   for (const it of all) it.nested = nested.has(it.sid);
-  const branchesOf = (it) => (branches.get(it.sid) || []).slice().sort((a, b) => b.updated - a.updated);
-  const withBranches = (it) => {
-    let h = itemHTML(it);
+  // 会話の行が無い子セッション（ジョブとしてだけ見えているもの）。会話の行があればそちらに任せる（同じ名前が2行並ばないように）
+  const itemSids = new Set(all.map((it) => it.sid));
+  const kidJobs = new Map();
+  const freeJobs = [];
+  for (const j of d.jobs) {
+    if (j.sessionId && itemSids.has(j.sessionId)) continue;
+    let p = j.sessionId && jp[j.sessionId] && S.items.has(jp[j.sessionId]) ? jp[j.sessionId] : "";
+    if (!p) { const pi = byName.get(d.links[j.name]); p = pi ? pi.sid : ""; }  // team の状況表に書いた司令塔の名前でも引く
+    if (p) { if (!kidJobs.has(p)) kidJobs.set(p, []); kidJobs.get(p).push(j); } else freeJobs.push(j);
+  }
+  const kidsOf = (it) => ({
+    items: (kidItems.get(it.sid) || []).slice().sort((a, b) => (b.updated || 0) - (a.updated || 0)),
+    jobs: (kidJobs.get(it.sid) || []).slice().sort((a, b) => (b.updated || 0) - (a.updated || 0)),
+    subs: subsOf[it.sid] || [],
+  });
+  const working = (it) => ["busy", "waiting", "run"].includes(it.status);
+  // 子のどれかが動いているか（孫まで見る）
+  const kidsBusy = (it, depth = 0) => {
+    if (depth > 4) return false;
+    const k = kidsOf(it);
+    return k.items.some((c) => working(c) || kidsBusy(c, depth + 1)) || k.jobs.some((j) => JOB_ACTIVE.has(j.state)) || k.subs.some((a) => a.running);
+  };
+  const kidsActive = (it, depth = 0) => {
+    if (depth > 4) return false;
+    const k = kidsOf(it);
+    return k.items.some((c) => c.active || kidsActive(c, depth + 1)) || k.jobs.some((j) => JOB_ACTIVE.has(j.state)) || k.subs.some((a) => a.running);
+  };
+  // Active: 今の作業の中心（作業中・確認待ち・返答中、または最近まで動いていたもの）。子が Active・動いているなら親も Active
+  const isActive = (it) => !it.manual && (it.active || kidsActive(it));
+  for (const it of all) it.archived = !isActive(it);  // ボタンとメニューは、実際に出る側に合わせる
+  const descend = (it, f, depth = 0) => {  // 子孫の会話をたどる
+    if (depth > 4) return;
+    const k = kidsOf(it);
+    for (const c of k.items) { f(c); descend(c, f, depth + 1); }
+  };
+  const lastOf = (it) => {  // 並びは子も含めた最後の動き
+    let t = it.updated || 0;
+    descend(it, (c) => { t = Math.max(t, c.updated || 0); });
+    for (const j of kidsOf(it).jobs) t = Math.max(t, j.updated || 0);
+    return t;
+  };
+  const treeOpen = (it) => S.treeOpen.has(it.sid) || (!S.treeShut.has(it.sid) && kidsBusy(it));
+  // 子の会話と子のジョブを名前で束ねる。team スキルで作り直した子は同じ名前の会話・ジョブが何本もできるので、
+  // いちばん新しいものだけ並べ、古いものはその下に畳む
+  const kidGroups = (it) => {
+    const k = kidsOf(it);
+    const rows = [...k.items.map((c) => ({ kind: "item", obj: c, name: c.name, t: c.updated || 0, key: c.sid })),
+      ...k.jobs.map((j) => ({ kind: "job", obj: j, name: j.name, t: j.updated || 0, key: "job:" + j.id }))]
+      .sort((a, b) => b.t - a.t);
+    const byNm = new Map();
+    const out = [];
+    for (const r of rows) {
+      const top = byNm.get(r.name);
+      if (top) { top.older.push(r); continue; }
+      r.older = [];
+      byNm.set(r.name, r);
+      out.push(r);
+    }
+    return out;
+  };
+  const rowBusy = (r) => (r.kind === "item" ? working(r.obj) : JOB_ACTIVE.has(r.obj.state));
+  const openKey = (key, busy) => S.treeOpen.has(key) || (!S.treeShut.has(key) && busy);
+  const kidRow = (r, depth, twist = "", n = 0) => {
+    if (r.kind === "item") return tree(r.obj, depth, twist ? { twist, n, key: r.key } : null);
+    if (r.obj.sessionId) order.push(r.obj.sessionId);
+    return jobHTML(r.obj, true, false, depth, twist, n, r.key);
+  };
+  const tree = (it, depth = 0, extra = null) => {
+    const groups = kidGroups(it);
+    const subs = kidsOf(it).subs;
+    const n = groups.length + subs.length;
+    const open = n > 0 && treeOpen(it);
     order.push(it.sid);
-    for (const c of branchesOf(it)) { order.push(c.sid); h += itemHTML(c, "child"); }
+    // 古い同名の束を持つ子は、自分の子が無ければその束の開閉を自分の印で出す
+    const tw = n ? (open ? "open" : "shut") : extra ? extra.twist : "";
+    let h = itemHTML(it, depth ? "child" : "", depth, tw, n || (extra ? extra.n : 0), n ? it.sid : extra ? extra.key : "");
+    if (depth > 3) return h;
+    if (open) {
+      for (const g of groups) {
+        const gopen = g.older.length > 0 && openKey(g.key, g.older.some(rowBusy));
+        if (g.kind === "item" && kidGroups(g.obj).length + kidsOf(g.obj).subs.length) {
+          h += tree(g.obj, depth + 1);  // 自分の子を持つ会話は、古い同名の束を自分の子の後ろに出す
+          if (g.older.length) for (const r of g.older) h += kidRow(r, depth + 2);
+          continue;
+        }
+        h += kidRow(g, depth + 1, g.older.length ? (gopen ? "open" : "shut") : "", g.older.length);
+        if (gopen) for (const r of g.older) h += kidRow(r, depth + 2);
+      }
+      for (const a of subs) { order.push(a.sel); h += subHTML(a, depth + 1); }
+    }
     return h;
   };
-  // Active: 今の作業の中心（作業中・確認待ち・返答中、または最近まで動いていたもの）。分岐が Active なら元の会話も Active
-  const isActive = (it) => !it.manual && (it.active || branchesOf(it).some((c) => c.active));
-  for (const it of all) it.archived = !isActive(it);  // ボタンとメニューは、実際に出る側に合わせる
-  const lastOf = (it) => Math.max(it.updated || 0, ...branchesOf(it).map((c) => c.updated || 0));  // 並びは分岐も含めた最後の動き
+  const treeSids = (it) => {
+    const out = [it.sid];
+    const add = (x) => { const k = kidsOf(x); out.push(...k.jobs.map((j) => j.sessionId).filter(Boolean), ...k.subs.map((a) => a.sel)); };
+    add(it);
+    descend(it, (c) => { out.push(c.sid); add(c); });
+    return out;
+  };
+  const treeRows = (it) => { let n = 1 + kidsOf(it).jobs.length; descend(it, (c) => { n += 1 + kidsOf(c).jobs.length; }); return n; };
   const topLevel = all.filter((it) => !nested.has(it.sid));
   const live = topLevel.filter(isActive);
-  const byName = new Map(all.filter((it) => it.agent).map((it) => [it.agent, it]));
-  const kids = new Map();
-  const orphans = [];
-  const finishedJobs = [];
-  // 開いているセッションと同じ会話のジョブは、開いているセッションの行に任せる（同じ名前が2行並ばないように）
-  const liveSids = new Set(all.filter((it) => it.kind === "live").map((it) => it.sid));
-  for (const j of d.jobs.filter((j) => !liveSids.has(j.sessionId))) {
-    if (!JOB_ACTIVE.has(j.state)) { finishedJobs.push(j); continue; }  // 完了・停止・失敗は Archive
-    const parent = byName.get(d.links[j.name]);
-    if (parent && isActive(parent)) { if (!kids.has(parent.sid)) kids.set(parent.sid, []); kids.get(parent.sid).push(j); }
-    else if (!(parent && parent.manual)) orphans.push(j);  // 親を手でアーカイブしたときは子も隠す
-  }
-  // プロジェクトの見出しで分けて、中は更新の新しい順。バックグラウンドの子は親の下、分岐は元の会話の下
-  const jobHit = (j) => !q || j.name.toLowerCase().includes(q);
+  const orphans = freeJobs.filter((j) => JOB_ACTIVE.has(j.state));
+  const finishedJobs = freeJobs.filter((j) => !JOB_ACTIVE.has(j.state));  // 完了・停止・失敗は Archive
+  // プロジェクトの見出しで分けて、中は更新の新しい順
   const jobEntry = (j, acts = false) => ({
     t: j.updated || 0, p: projectOf(j.cwd), n: 1, sids: [j.sessionId], hkey: "job:" + j.id, del: [], obj: j,
     html: () => { if (j.sessionId) order.push(j.sessionId); return jobHTML(j, false, acts); },
   });
   const liveEntries = [];
   for (const it of live) {
-    const mine = kids.get(it.sid) || [];
-    if (!hit(it) && !mine.some(jobHit) && !branchesOf(it).some(hit)) continue;
-    liveEntries.push({
-      t: lastOf(it), p: projectOf(it.cwd), n: 1 + mine.length,
-      sids: [it.sid, ...branchesOf(it).map((c) => c.sid), ...mine.map((j) => j.sessionId)],
-      html: () => { let h = withBranches(it); for (const j of mine) { if (j.sessionId) order.push(j.sessionId); h += jobHTML(j); } return h; },
-    });
+    liveEntries.push({ t: lastOf(it), p: projectOf(it.cwd), n: treeRows(it), sids: treeSids(it), html: () => tree(it) });
   }
-  for (const j of orphans.filter(jobHit)) liveEntries.push(jobEntry(j));
-  const liveRows = live.length + orphans.length + [...kids.values()].reduce((n, a) => n + a.length, 0);
+  for (const j of orphans) liveEntries.push(jobEntry(j));
+  const liveRows = liveEntries.reduce((n, e) => n + e.n, 0);
   S.grpRows = new Map();
-  html += section("live", "Active", liveRows, groupedHTML("live", liveEntries, q) || `<div class="list-empty">${q ? "見つからない" : "今の作業はない"}</div>`);
+  html += section("live", "Active", liveRows, groupedHTML("live", liveEntries) || `<div class="list-empty">今の作業はない</div>`);
   // Archive: しばらく動いていない会話（7日以内）、完了・停止・失敗したジョブ、手でアーカイブしたもの。非表示にしたものは一覧に出さず、設定の「非表示を見る」から開く
   const archEntries = [
-    ...topLevel.filter((it) => !isActive(it)).map((it) => ({
-      t: lastOf(it), p: projectOf(it.cwd), n: 1, sids: [it.sid, ...branchesOf(it).map((c) => c.sid)], hkey: it.sid, obj: it,
-      match: hit(it) || branchesOf(it).some(hit),
-      del: [it, ...branchesOf(it)].filter(canDelete).map((x) => x.sid),
-      html: () => withBranches(it),
-    })),
-    ...finishedJobs.map((j) => ({ ...jobEntry(j, true), match: jobHit(j) })),
+    ...topLevel.filter((it) => !isActive(it)).map((it) => {
+      const fam = [it];
+      descend(it, (c) => fam.push(c));
+      return {
+        t: lastOf(it), p: projectOf(it.cwd), n: 1, sids: treeSids(it), hkey: it.sid, obj: it,
+        del: fam.filter(canDelete).map((x) => x.sid),
+        html: () => tree(it),
+      };
+    }),
+    ...finishedJobs.map((j) => jobEntry(j, true)),
   ];
   for (const e of archEntries) { e.hidden = !!S.hidden[e.hkey] && e.t <= S.hidden[e.hkey]; e.obj.hidden = e.hidden; }
-  const shownEntries = archEntries.filter((e) => !e.hidden && e.match);
-  S.hiddenEntries = archEntries.filter((e) => e.hidden);  // 検索の絞り込みには関係なく全部（ダイアログ側で並べる）
-  html += section("recent", "Archive", shownEntries.length, groupedHTML("recent", shownEntries, q, true) || `<div class="list-empty">${q ? "見つからない" : "なし"}</div>`);
+  const shownEntries = archEntries.filter((e) => !e.hidden);
+  S.hiddenEntries = archEntries.filter((e) => e.hidden);  // 全部（ダイアログ側で並べる）
+  html += section("recent", "Archive", shownEntries.length, groupedHTML("recent", shownEntries, true) || `<div class="list-empty">なし</div>`);
 
   const list = $("#list");
   const top = list.scrollTop;
@@ -811,6 +937,10 @@ function renderList() {
 function current() {
   return S.items.get(S.sel) || null;
 }
+function subOf(sel) {
+  const parent = sel.split("~")[0];
+  return ((S.data?.subagents || {})[parent] || []).find((a) => a.sel === sel) || null;
+}
 function jobOf(sid) {
   return (S.data?.jobs || []).find((j) => j.sessionId === sid) || null;
 }
@@ -819,12 +949,15 @@ function renderHead() {
   if (!S.sel) return;
   const it = current();
   const job = jobOf(S.sel);
-  const name = (it && it.name) || (job && job.name) || S.meta.custom_title || S.meta.title || "新しい会話";
-  let st = it ? it.status : "done";
-  if (S.run && S.run.state === "running") st = "run";
-  if (job) st = JOB_DOT[job.state] === "busy" ? "busy" : job.state === "blocked" ? "waiting" : "done";
+  const sub = S.sel.includes("~") ? subOf(S.sel) : null;
+  const name = (sub && `${sub.desc}（サブエージェント）`) || (it && it.name) || (job && job.name) || S.meta.custom_title || S.meta.title || "新しい会話";
+  let working = !!(it && WORKING.has(it.status));
+  let asking = !!(it && it.status === "waiting");
+  if (S.run && S.run.state === "running") working = true;
+  if (job) { working = working || JOB_WORKING.has(job.state); asking = asking || job.state === "blocked"; }
+  if (sub) { working = sub.running; asking = false; }
   if (!$("#h-title-edit").hidden) { /* 名前を変えている最中は書き換えない */ } else $("#h-title").textContent = name;
-  $("#h-dot").className = `dot ${statusDot(st)}`;
+  $("#h-dot").className = `dot ${dotClass(working, false, asking)}`;
 }
 
 // ---------------------------------------------------------------- 会話
@@ -991,7 +1124,122 @@ function renderLive() {
     }
   }
   $("#live").innerHTML = html;
+  // claude からの確認（許可・選択式の質問）。選びかけ・書きかけを消さないよう、同じ確認のあいだはカードを作り直さない
+  const pr = running && r.prompt;
+  if (pr) {
+    if (!S.promptEl || S.promptEl.dataset.id !== pr.id) S.promptEl = promptCard(r);
+    $("#live").appendChild(S.promptEl);
+  } else S.promptEl = null;
   if (stick) toBottom();
+}
+
+function promptCard(r) {
+  const p = r.prompt;
+  const el = document.createElement("div");
+  el.className = `pcard pc-${p.kind}`;
+  el.dataset.id = p.id;
+  if (p.kind === "ask") {
+    const qs = p.questions || [];
+    // 選択肢は番号つきの素朴な一覧にする（色の帯や見出しで飾らない）。「(Recommended)」は小さな「おすすめ」に置き換える
+    const optHTML = (o, j) => {
+      const rec = /\s*\((?:Recommended|recommended|推奨)\)\s*$/.test(o.label);
+      const label = o.label.replace(/\s*\((?:Recommended|recommended|推奨)\)\s*$/, "");
+      return `<button type="button" class="pc-opt" data-j="${j}" aria-pressed="false"><span class="pc-num">${j + 1}</span><span class="pc-ol">${esc(label)}${rec ? `<span class="pc-rec">おすすめ</span>` : ""}</span>${o.description ? `<span class="pc-od">${esc(o.description)}</span>` : ""}</button>`;
+    };
+    el.innerHTML = qs.map((q, i) => `
+      <div class="pc-q" data-i="${i}">
+        ${q.header || q.multi ? `<div class="pc-qh">${esc(q.header || "")}${q.multi ? `${q.header ? " · " : ""}いくつでも選べる` : ""}</div>` : ""}
+        <div class="pc-qt">${esc(q.question)}</div>
+        <div class="pc-opts">${q.options.map(optHTML).join("")}</div>
+        <input class="pc-other" type="text" placeholder="ほかの答えを書く" autocomplete="off">
+      </div>`).join("") + `<div class="pc-acts"><button type="button" class="ghost pc-no">答えない</button><button type="button" class="ghost pc-ok" disabled>答える</button></div>`;
+    const pick = (qi) => {
+      const box = el.querySelector(`.pc-q[data-i="${qi}"]`);
+      const q = qs[qi];
+      const sel = [...box.querySelectorAll('.pc-opt[aria-pressed="true"]')].map((b) => q.options[+b.dataset.j].label);
+      const other = box.querySelector(".pc-other").value.trim();
+      if (other) sel.push(other);
+      return sel.join(", ");
+    };
+    const ready = () => qs.every((_, i) => pick(i));
+    // 1問だけの1つ選ぶ質問は押したら答えるので、「答える」は複数のときと自由に書いたときだけ出す
+    const needOk = qs.length > 1 || qs.some((q) => q.multi);
+    const refresh = () => {
+      const ok = el.querySelector(".pc-ok");
+      ok.hidden = !(needOk || [...el.querySelectorAll(".pc-other")].some((x) => x.value.trim()));
+      ok.disabled = !ready();
+    };
+    const submit = () => {
+      if (!ready()) return;
+      const answers = {};
+      qs.forEach((q, i) => { answers[q.question] = pick(i); });
+      sendAnswer(r, p, true, answers);
+    };
+    el.addEventListener("click", (ev) => {
+      const b = ev.target.closest(".pc-opt");
+      if (b) {
+        const qi = +b.closest(".pc-q").dataset.i;
+        const q = qs[qi];
+        const on = b.getAttribute("aria-pressed") !== "true";
+        if (!q.multi) b.parentElement.querySelectorAll(".pc-opt").forEach((x) => x.setAttribute("aria-pressed", "false"));
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+        if (!q.multi && on) b.closest(".pc-q").querySelector(".pc-other").value = "";
+        refresh();
+        // 1問だけの1つ選ぶ質問は、押したらそのまま答える
+        if (qs.length === 1 && !q.multi && on) submit();
+        return;
+      }
+      if (ev.target.closest(".pc-ok")) submit();
+      if (ev.target.closest(".pc-no")) sendAnswer(r, p, false, null, "ユーザーは答えなかった");
+    });
+    el.addEventListener("input", (ev) => {
+      const inp = ev.target.closest(".pc-other");
+      if (!inp) return;
+      const qi = +inp.closest(".pc-q").dataset.i;
+      if (!qs[qi].multi && inp.value.trim()) inp.closest(".pc-q").querySelectorAll(".pc-opt").forEach((x) => x.setAttribute("aria-pressed", "false"));
+      refresh();
+    });
+    el.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.isComposing && ev.target.closest(".pc-other")) { ev.preventDefault(); submit(); }
+    });
+    refresh();
+  } else {
+    const plan = typeof p.input.plan === "string" ? p.input.plan : "";
+    const body = plan ? `<div class="pc-plan md">${md(plan)}</div>`
+      : `${p.summary ? `<div class="pc-sum">${esc(p.summary)}</div>` : ""}${p.detail ? `<pre class="pc-detail">${esc(p.detail)}</pre>` : ""}`;
+    el.innerHTML = `<div class="pc-head">${esc(plan ? "この計画で進めていい？" : `${p.label} を使っていい？`)}</div>
+      ${p.title && !plan && p.title !== p.summary ? `<div class="pc-title">${esc(p.title)}</div>` : ""}${body}
+      <div class="pc-acts"><input class="pc-why" type="text" placeholder="拒否する理由（書かなくてもよい）" autocomplete="off">
+      <button type="button" class="ghost pc-no">拒否</button><button type="button" class="ghost pc-ok">許可</button></div>`;
+    el.addEventListener("click", (ev) => {
+      if (ev.target.closest(".pc-ok")) sendAnswer(r, p, true, null);
+      if (ev.target.closest(".pc-no")) sendAnswer(r, p, false, null, el.querySelector(".pc-why").value.trim());
+    });
+    el.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.isComposing && ev.target.closest(".pc-why")) { ev.preventDefault(); sendAnswer(r, p, false, null, ev.target.value.trim()); }
+    });
+  }
+  return el;
+}
+
+// 確認カードが出ているあいだ、入力欄の外で数字キーを押すと1問目のその番号を選ぶ
+document.addEventListener("keydown", (ev) => {
+  const el = S.promptEl;
+  if (!el || !el.isConnected || ev.ctrlKey || ev.metaKey || ev.altKey || ev.isComposing || !/^[1-9]$/.test(ev.key)) return;
+  if (ev.target.closest && ev.target.closest("input, textarea, select, [contenteditable]")) return;
+  const b = el.querySelectorAll('.pc-q[data-i="0"] .pc-opt')[+ev.key - 1];
+  if (b && !b.disabled) { ev.preventDefault(); b.click(); }
+});
+
+async function sendAnswer(r, p, allow, answers, message = "") {
+  if (!S.promptEl) return;
+  S.promptEl.querySelectorAll("button, input").forEach((x) => { x.disabled = true; });
+  try {
+    await api("/api/answer", { sid: r.sid, id: p.id, allow, answers: answers || {}, message });
+  } catch (e) {
+    toast(e.message);
+    if (S.promptEl) S.promptEl.querySelectorAll("button, input").forEach((x) => { x.disabled = false; });
+  }
 }
 
 function tick() {
@@ -1175,7 +1423,13 @@ function composerState() {
   const job = jobOf(S.sel);
   const running = S.run && S.run.state === "running";
   // 送れないときだけ入力欄の薄い字で短く知らせる
-  if (job) return { off: true, hint: "読むだけ", running };
+  if (S.sel.includes("~")) return { off: true, hint: "サブエージェントの会話は読むだけ", running: false };
+  // 動いている claude --bg の子には、子の画面へ直接打ち込む（サーバーが claude attach で送る）
+  if (it && it.kind === "live" && it.bg && !it.own) {
+    if (it.status === "waiting") return { off: true, hint: "子セッションが確認待ち（ターミナルの claude attach で答える）", running: false };
+    return { off: false, hint: it.status === "busy" ? "子セッションに直接送る（作業中なので子の側で順番待ちになる）" : "子セッションに直接送る（Enter）", running: false };
+  }
+  if (job) return { off: true, hint: "読むだけ（止まっている子セッション）", running };
   if (running) return { off: false, hint: "次の指示（Enter でキューに追加）", running };
   if (it && it.kind === "live" && it.status === "busy") return { off: true, hint: "作業中", running };
   return { off: false, hint: "", running };
@@ -1219,6 +1473,18 @@ async function send() {
   if ((!text && !imgs.length) || !S.sel || S.sending) return;
   const c = composerState();
   if (c.off) return;
+  const side = text.match(/^\/btw(?:\s+([\s\S]+))?$/i);   // /btw 質問: 会話に残さず、中身だけで答える脇道の質問
+  if (side) {
+    const q = (side[1] || "").trim();
+    if (!q) { toast("質問を書いて"); return; }
+    $("#input").value = "";
+    delete S.drafts[S.sel];
+    LS.set("drafts", S.drafts);
+    autosize();
+    updateComposer();
+    askBtw(S.sel, q);
+    return;
+  }
   S.sending = true;
   updateComposer();
   try {
@@ -1232,6 +1498,7 @@ async function send() {
     autosize();
     if (r.queued) { if (S.run) S.run.queue = r.queue; renderQueue(); }
     else if (r.mode === "fork") toast("分岐した新しい会話として送った");
+    else if (r.mode === "attach") toast("子セッションに直接送った");
     else { S.optimistic = { text, images: imgs.map((i) => i.url), at: Date.now() }; renderLive(); toBottom(); }
   } catch (e) {
     toast(e.message);
@@ -1239,6 +1506,81 @@ async function send() {
     S.sending = false;
     updateComposer();
   }
+}
+
+// /btw の答えは会話に出さず、ダイアログに出す。返答中でもキューには積まず、すぐ聞く
+let btwSeq = 0;
+async function askBtw(sid, q, shown) {
+  const seq = ++btwSeq;
+  const a = $("#btw-a");
+  $("#btw-q").textContent = shown || q;
+  a.textContent = "考え中…";
+  a.classList.add("wait");
+  $("#btw-copy").hidden = true;
+  $("#dlg-btw")._answer = "";
+  $("#dlg-btw").hidden = false;
+  try {
+    const r = await api("/api/btw", { sid, text: q });
+    if (seq !== btwSeq) return;
+    a.classList.remove("wait");
+    a.innerHTML = md(r.answer);
+    $("#dlg-btw")._answer = r.answer;
+    $("#btw-copy").hidden = false;
+  } catch (e) {
+    if (seq !== btwSeq) return;
+    a.classList.remove("wait");
+    a.textContent = e.message;
+  }
+}
+function closeBtw() {
+  btwSeq++;
+  $("#dlg-btw").hidden = true;
+  if (!$("#input").disabled) $("#input").focus();
+}
+
+// チャットの文字を選ぶと小さな入力欄が出る。質問を打って Enter で、選んだ部分について /btw と同じ脇道の質問をする。
+// 入力欄にはまだ移さない（選んだ文字を Ctrl+C で写せるように）。文字を打ち始めたら入力欄に移る
+const ASK_MAX = 4000;
+let askText = "";
+function askHide() {
+  const a = $("#ask");
+  if (a.hidden) return;
+  a.hidden = true;
+  $("#ask-q").value = "";
+  askText = "";
+}
+function askShow() {
+  if (!S.sel || jobOf(S.sel)) return;
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return;
+  const r = sel.getRangeAt(0);
+  if (!$("#scroller").contains(r.commonAncestorContainer)) return;
+  const text = sel.toString().trim();
+  if (!text) return;
+  askText = text.length > ASK_MAX ? text.slice(0, ASK_MAX) + "…" : text;
+  const rects = r.getClientRects();
+  const first = rects[0] || r.getBoundingClientRect();
+  const last = rects[rects.length - 1] || first;
+  const a = $("#ask");
+  $("#ask-quote").textContent = text.replace(/\s+/g, " ").slice(0, 80);
+  $("#ask-q").value = "";
+  a.hidden = false;
+  const w = a.offsetWidth, h = a.offsetHeight;
+  const x = Math.min(Math.max(8, last.left), window.innerWidth - w - 8);
+  let y = last.bottom + 8;
+  if (y + h > window.innerHeight - 8) y = Math.max(8, first.top - h - 8);
+  a.style.left = x + "px";
+  a.style.top = y + "px";
+}
+function askSubmit() {
+  const q = $("#ask-q").value.trim();
+  if (!q || !askText || !S.sel) return;
+  const quote = askText;
+  const body = quote.split("\n").map((l) => "> " + l).join("\n");
+  const shown = `「${quote.replace(/\s+/g, " ").slice(0, 80)}${quote.length > 80 ? "…" : ""}」\n${q}`;
+  askHide();
+  window.getSelection().removeAllRanges();
+  askBtw(S.sel, `会話の中の次の部分について質問する。\n\n${body}\n\n${q}`, shown);
 }
 
 async function stop() {
@@ -1304,6 +1646,7 @@ function onRun(r) {
 
 async function select(sid, keepState) {
   if (!sid) return;
+  askHide();
   if (S.sel !== sid || !keepState) {
     S.open.clear();
     S.pending = null;
@@ -1354,7 +1697,7 @@ function move(delta) {
 // ---------------------------------------------------------------- 名前を変える
 
 function startRename() {
-  if (!S.sel) return;
+  if (!S.sel || S.sel.includes("~")) return;  // サブエージェントには名前を付けない
   const t = $("#h-title"), inp = $("#h-title-edit");
   inp.value = t.textContent;
   t.hidden = true;
@@ -1404,8 +1747,8 @@ function menuItems(sid) {
   }
   return list;
 }
-function openMenu(sid, x, y, alignRight) {
-  if (sid) showMenu(menuItems(sid), x, y, { alignRight });
+function openMenu(sid, x, y) {
+  if (sid) showMenu(menuItems(sid), x, y);
 }
 const CHECK = `<svg class="chk" viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M4.5 10.5 8.5 14.5 15.5 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 const CHEVRON = `<svg class="chev" viewBox="0 0 10 10" width="9" height="9" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
@@ -1475,11 +1818,12 @@ function closeMenu() {
 // ---------------------------------------------------------------- 新しい会話
 
 let folderList = [];
+let folderTouched = false;   // 欄に打ち込んだあとだけ候補を絞る（最初と候補を選んだ直後は全部出す）
 async function openNew() {
   const dlg = $("#dlg-new");
   dlg.hidden = false;
-  const it = current();
-  $("#n-folder").value = short((it && it.cwd) || S.meta.cwd || "") || "~";
+  folderTouched = false;
+  $("#n-folder").value = "~/project";
   $("#n-name").value = "";
   $("#n-text").value = "";
   $("#n-model").value = S.defModel || "";
@@ -1490,12 +1834,13 @@ async function openNew() {
     const r = await api("/api/folders");
     S.home = r.home || S.home;
     folderList = r.folders || [];
+    if (!folderTouched && r.default) $("#n-folder").value = short(r.default);
     renderFolders();
   } catch (e) { toast(e.message); }
 }
 function renderFolders() {
-  const v = $("#n-folder").value.trim().toLowerCase();
   const cur = $("#n-folder").value.trim();
+  const v = folderTouched ? cur.toLowerCase() : "";
   const list = folderList.map(short).filter((f) => !v || f.toLowerCase().includes(v.replace(/^~\/?/, "")) || f.toLowerCase().startsWith(v)).slice(0, 40);
   $("#n-folders").innerHTML = list.map((f) => `<button type="button" class="${f === cur ? "sel" : ""}" data-folder="${esc(f)}">${esc(f)}</button>`).join("")
     || `<div class="list-empty">候補なし</div>`;
@@ -1504,7 +1849,7 @@ function closeNew() { $("#dlg-new").hidden = true; }
 async function goNew() {
   const text = $("#n-text").value.trim();
   if (!text) { $("#n-text").focus(); toast("最初の指示を書いて"); return; }
-  let cwd = $("#n-folder").value.trim() || "~";
+  let cwd = $("#n-folder").value.trim() || "~/project";
   if (cwd.startsWith("~")) cwd = S.home + cwd.slice(1);
   $("#n-go").disabled = true;
   try {
@@ -1536,6 +1881,348 @@ const MODEL_CHOICES = [["", "Claude の設定に従う"], ["opus", "Opus"], ["so
 
 // ---------------------------------------------------------------- つなぎこみ
 
+// ---- Todo（自分用のメモ）。サイドバーの一番上のバーで開閉する。日付ごとに持ち、2日分（既定は今日と明日）を並べて出す。保存先はこのブラウザの localStorage ----
+const TODO = { items: [], open: true, noteId: null, noteAt: 0, edit: new Set(), drafts: {}, off: 0, day: "" };   // edit: 編集状態の日（追加の欄が出て名前を直接書き換えられる）、drafts: 日ごとの追加欄の書きかけ   // off: 今日から数えた、左に出す日の位置（0 なら今日と明日）
+const DOW = "日月火水木金土";
+const TODO_DEL = '<svg viewBox="0 0 20 20" width="13" height="13" aria-hidden="true"><path d="M5.5 5.5l9 9M14.5 5.5l-9 9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
+const TODO_COPY = '<svg viewBox="0 0 20 20" width="13" height="13" aria-hidden="true"><rect x="7.5" y="7.5" width="8" height="8" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M12.5 7.5v-1a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v4a2 2 0 0 0 2 2h1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
+const TODO_PENCIL = '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const TODO_PREV = '<svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M12.5 4.5 7 10l5.5 5.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const TODO_NEXT = '<svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M7.5 4.5 13 10l-5.5 5.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const TODO_FOLD = '<svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M5 12.5l5-5 5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const TODO_SWEEP = '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M4 7h16M9 7V4.5h6V7M6.5 7l.8 12.5h9.4L17.5 7M10 11v5M14 11v5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const TODO_NOTE = '<svg viewBox="0 0 20 20" width="12" height="12" aria-hidden="true"><path d="M4 5.5h12M4 10h12M4 14.5h7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>';
+const TODO_CHECK ='<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const todoId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+
+const dayKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const dayObj = (k) => { const [y, m, d] = k.split("-").map(Number); return new Date(y, m - 1, d); };
+const todayKey = () => dayKey(new Date());
+const addDays = (k, n) => { const d = dayObj(k); d.setDate(d.getDate() + n); return dayKey(d); };
+function dayDate(k) {
+  const d = dayObj(k), y = d.getFullYear() === new Date().getFullYear() ? "" : `${d.getFullYear()}/`;
+  return `${y}${d.getMonth() + 1}/${d.getDate()}（${DOW[d.getDay()]}）`;
+}
+function dayName(k) {
+  const diff = Math.round((dayObj(k) - dayObj(todayKey())) / 86400000);
+  return { "-2": "一昨日", "-1": "昨日", "0": "今日", "1": "明日", "2": "明後日" }[diff] || "";
+}
+
+function todoLoad() {
+  const v = LS.get("todos", []), t = todayKey();
+  let fixed = false;
+  TODO.items = (Array.isArray(v) ? v : [])
+    .filter((x) => x && typeof x.id === "string" && typeof x.text === "string")
+    .map((x) => {
+      const ok = typeof x.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(x.date);
+      if (!ok) fixed = true;
+      const o = { id: x.id, text: x.text, done: !!x.done, date: ok ? x.date : t };   // 日付が無い古い項目は今日のものにする
+      if (typeof x.note === "string" && x.note) o.note = x.note;
+      return o;
+    });
+  if (fixed) todoSave();
+}
+function todoSave() { LS.set("todos", TODO.items); }
+
+// 畳んでいるときは上のバーだけ、開いているときは下のカードだけを見せる（開くとバーは隠れ、閉じるとカードが隠れる）
+function todoSetOpen(on) {
+  TODO.open = on;
+  const panel = $("#todo-panel"), btn = $("#todo-btn");
+  const hadFocus = $("#todo").contains(document.activeElement);   // 押したボタンが隠れる側にあるので、フォーカスを向こう側へ移す
+  TODO.edit.clear(); TODO.drafts = {};
+  if (on) { TODO.off = 0; renderTodo(); }
+  $("#todo").classList.toggle("open", on);
+  panel.inert = !on;
+  $(".todo-head").inert = on;
+  btn.setAttribute("aria-expanded", on ? "true" : "false");
+  if (hadFocus) (on ? $(".todo-fold", panel) : btn).focus({ preventScroll: true });
+}
+
+// 開いているときの1行目（先頭の日の見出し）に、バーにあった前後の日への移動と、閉じるボタンも入れる
+function todoDay(k, today, first) {
+  const items = TODO.items.filter((x) => x.date === k);
+  const open = items.filter((x) => !x.done), done = items.filter((x) => x.done);
+  const next = addDays(k, 1), tip = esc(`${dayName(next) || dayDate(next)}にも入れる`), label = dayName(k) || dayDate(k);
+  const editing = TODO.edit.has(k);
+  const rows = [...open, ...done].map((x) => {
+    const text = editing
+      ? `<input class="todo-name" data-id="${esc(x.id)}" value="${esc(x.text)}" maxlength="200" autocomplete="off" spellcheck="false" aria-label="名前を直す">`
+      : `<span class="todo-text">${esc(x.text)}</span>`;
+    return `<li class="todo-item${x.done ? " done" : ""}" data-id="${esc(x.id)}"${editing ? "" : ' draggable="true"'}><input type="checkbox"${x.done ? " checked" : ""} aria-label="完了">${text}${x.note && !editing ? `<span class="todo-note-mark" data-tip="メモあり">${TODO_NOTE}</span>` : ""}${editing ? `<span class="todo-acts">${x.done ? "" : `<button type="button" class="icon-btn todo-act todo-copy" data-tip="${tip}" aria-label="${tip}">${TODO_COPY}</button>`}<button type="button" class="icon-btn todo-act todo-del" data-tip="消す" aria-label="消す">${TODO_DEL}</button></span>` : ""}</li>`;   // 複製と消すは編集状態のときだけ（普段は出さず、幅も取らない）
+  }).join("");
+  const add = editing ? `<div class="todo-add"><input class="todo-in" data-date="${k}" value="${esc(TODO.drafts[k] || "")}" autocomplete="off" spellcheck="false" maxlength="200" placeholder="やることを追加" aria-label="${esc(label)}にやることを追加"></div>` : "";
+  const tipEdit = editing ? "編集を終える" : "編集";
+  const goPrev = first ? `<button type="button" class="icon-btn todo-prev" data-tip="1日前" aria-label="1日前">${TODO_PREV}</button>` : "";
+  const goNext = first ? `<button type="button" class="icon-btn todo-next" data-tip="1日後" aria-label="1日後">${TODO_NEXT}</button>` : "";
+  const sweep = done.length ? `<button type="button" class="icon-btn todo-sweep" data-tip="完了したものを消す" aria-label="${esc(label)}の完了したものを消す">${TODO_SWEEP}</button>` : "";
+  const fold = first ? `<button type="button" class="icon-btn todo-fold" data-tip="閉じる（Esc）" aria-label="Todo を閉じる">${TODO_FOLD}</button>` : "";
+  const named = k === today ? dayName(k) : "";   // 「今日」の名前を出すのは今日だけ。ほかの日は日付だけ
+  const when = named ? `<span class="todo-day-name todo-day-word">${named}</span><span class="todo-day-date">${dayDate(k)}</span>` : `<span class="todo-day-name">${dayDate(k)}</span>`;   // 「今日」の語は狭いときに消せるよう別のクラスにしておく（日付だけでもオレンジで今日と分かる）
+  const pad = '<span class="todo-pad"></span>';   // ボタンが無い行は同じ幅の空きを置いて、ごみ箱の位置をそろえる
+  // 見出しは 左=閉じる（先頭の日だけ）・真ん中=‹ 日付 ›（先頭の日だけ矢印）・右=完了を消す・編集（編集は先頭の日の1つだけ。見えている日がまとめて編集状態になる）。先頭の日が今日でないときは、日付を押すと今日に戻る
+  const mid = first && TODO.off !== 0 ? `<button type="button" class="todo-label todo-today" data-tip="今日に戻る" aria-label="今日に戻る">${when}</button>` : `<span class="todo-label">${when}</span>`;
+  return `<section class="todo-day${k === today ? " is-today" : ""}" data-date="${k}">
+    <div class="todo-day-head${first ? " first" : ""}"><span class="todo-side">${fold}</span><span class="todo-mid">${goPrev}${mid}${goNext}</span><span class="todo-tools">${sweep}${first ? `<button type="button" class="icon-btn todo-edit-btn${editing ? " on" : ""}" data-tip="${tipEdit}" aria-label="${tipEdit}" aria-pressed="${editing}">${editing ? TODO_CHECK : TODO_PENCIL}</button>` : pad}</span></div>
+    <ul class="todo-list">${rows || '<li class="todo-empty">なし</li>'}</ul>${add}
+  </section>`;
+}
+
+function renderTodo() {
+  const today = todayKey();
+  TODO.day = today;
+  const rest = TODO.items.filter((x) => x.date === today && !x.done).length;
+  const badge = $("#todo-badge");
+  badge.hidden = !rest;
+  badge.textContent = rest > 99 ? "99+" : String(rest);
+  const left = addDays(today, TODO.off), body = $("#todo-body");
+  // 追加の欄や名前の欄で打っている最中なら、作り直したあともそこへ戻す。前後の日への移動ボタンも同じ（キーボードで続けて押せるように）
+  const ae = document.activeElement, mine = ae && body.contains(ae);
+  const ctl = mine && ["todo-prev", "todo-today", "todo-next"].find((c) => ae.classList.contains(c));
+  const focus = mine && ae.classList.contains("todo-in") ? { add: ae.dataset.date } : mine && ae.classList.contains("todo-name") ? { name: ae.dataset.id } : ctl ? { ctl } : null;
+  body.innerHTML = [left, addDays(left, 1)].map((k, i) => todoDay(k, today, i === 0)).join("");
+  if (TODO.noteId) placeTodoNote();   // 並びが変わっても、開いているメモの吹き出しは項目についていく
+  if (focus && focus.ctl) { (body.querySelector("." + focus.ctl) || body.querySelector(".todo-next")).focus({ preventScroll: true }); return; }   // 今日に戻ると「今日」ボタンは消える
+  const inp = !focus ? null : focus.add ? [...body.querySelectorAll(".todo-in")].find((n) => n.dataset.date === focus.add) : [...body.querySelectorAll(".todo-name")].find((n) => n.dataset.id === focus.name);
+  if (inp) { inp.focus({ preventScroll: true }); inp.setSelectionRange(inp.value.length, inp.value.length); }
+}
+
+// 追加の欄や名前の欄に文字を打っている最中か（別の窓の変更や日付の確認で作り直して、書きかけを消さないため）
+const todoTyping = () => !$("#dlg-todo").hidden || (document.activeElement && $("#todo-body").contains(document.activeElement) && document.activeElement.tagName === "INPUT" && document.activeElement.type !== "checkbox");
+
+// ---- 項目のメモ。項目をクリックすると、その項目のすぐ右に吹き出しのように開き、書いたぶんは自動で保存する（名前も上の欄で直せる）
+const todoNoteItem = () => (TODO.noteId ? TODO.items.find((x) => x.id === TODO.noteId) : null);   // 別の窓で読み込み直されても、最新の項目を引く
+function openTodoNote(id) {
+  const it = TODO.items.find((x) => x.id === id);
+  if (!it) return;
+  if (TODO.noteId) todoNoteCommitTitle();   // 別の項目のメモを開いていたら、その名前を確定してから移る
+  hideTip();
+  TODO.noteId = id;
+  TODO.noteAt = performance.now();
+  $("#tn-day").textContent = `${dayName(it.date) ? dayName(it.date) + " " : ""}${dayDate(it.date)}`;
+  $("#tn-title").value = it.text;
+  const note = $("#tn-note");
+  note.value = it.note || "";
+  $("#dlg-todo").hidden = false;
+  placeTodoNote();
+  if ($("#dlg-todo").hidden) return;   // 置く場所が無ければ（項目が見えない）閉じている
+  note.focus({ preventScroll: true });
+  note.setSelectionRange(note.value.length, note.value.length);
+  note.scrollTop = note.scrollHeight;
+}
+// 吹き出しを、開いている項目の右に置く。吹き出しの角（--ty）は項目の高さの真ん中に向ける。項目が見えなくなったら閉じる
+function placeTodoNote() {
+  const pop = $("#dlg-todo");
+  if (pop.hidden) return;
+  const body = $("#todo-body"), side = $("#side").getBoundingClientRect(), br = body.getBoundingClientRect();
+  const li = [...body.querySelectorAll(".todo-item")].find((n) => n.dataset.id === TODO.noteId);
+  const r = li && li.getBoundingClientRect();
+  if (!li || !side.width || r.bottom < br.top + 4 || r.top > br.bottom - 4) { closeTodoNote(false); return; }
+  body.querySelectorAll(".todo-item.noting").forEach((n) => n !== li && n.classList.remove("noting"));
+  li.classList.add("noting");   // 開いている項目に色を残す
+  const vw = window.innerWidth, vh = window.innerHeight, card = $(".todo-card").getBoundingClientRect();
+  const left = Math.max(card.right + 10, side.right + 4), width = Math.max(240, Math.min(380, vw - left - 12));
+  pop.style.left = `${left}px`;
+  pop.style.width = `${width}px`;
+  const h = pop.offsetHeight, cy = r.top + r.height / 2, top = Math.min(Math.max(8, cy - 28), Math.max(8, vh - h - 8));
+  pop.style.top = `${top}px`;
+  pop.style.setProperty("--ty", `${Math.min(Math.max(18, cy - top), Math.max(18, h - 18))}px`);
+}
+function todoNoteCommitTitle() {
+  const it = todoNoteItem(), inp = $("#tn-title"), v = inp.value.trim();
+  if (!it) return;
+  if (v && v !== it.text) { it.text = v; todoSave(); renderTodo(); }   // 一覧の名前もその場で変わる
+  inp.value = it.text;   // 空にしたときは元のまま
+}
+function closeTodoNote(refocus = true) {
+  if ($("#dlg-todo").hidden) return;
+  todoNoteCommitTitle();
+  const id = TODO.noteId;
+  TODO.noteId = null;
+  $("#dlg-todo").hidden = true;
+  renderTodo();   // メモの有無の印を一覧に反映する
+  if (!refocus) return;
+  const li = [...$("#todo-body").querySelectorAll(".todo-item")].find((n) => n.dataset.id === id);
+  if (li) $("input", li).focus({ preventScroll: true });
+}
+
+function wireTodo() {
+  todoLoad();
+  renderTodo();
+  const body = $("#todo-body");
+  const itemOf = (el) => { const li = el.closest(".todo-item"); return li ? TODO.items.find((x) => x.id === li.dataset.id) : null; };
+  const change = () => { hideTip(); todoSave(); renderTodo(); };
+  const pencil = () => body.querySelector(".todo-edit-btn");
+  // メモの吹き出し: 書いたら自動で保存。閉じるのは×・もう一度同じ項目を押す・外側を押す・Esc。別の項目を押すとそちらに移る
+  $("#dlg-todo").addEventListener("click", (e) => { if (e.target.closest("[data-close]")) closeTodoNote(); });
+  document.addEventListener("mousedown", (e) => {
+    if ($("#dlg-todo").hidden) return;
+    const t = e.target;
+    if (t.closest("#dlg-todo") || (t.closest(".todo-item") && !t.closest("input, button"))) return;   // 項目を押したときの開閉・移動は click 側で決める
+    closeTodoNote(false);
+  }, true);
+  window.addEventListener("resize", placeTodoNote);
+  body.addEventListener("scroll", placeTodoNote);
+  $("#tn-note").addEventListener("input", () => {
+    const it = todoNoteItem();
+    if (!it) return;
+    const v = $("#tn-note").value;
+    if (v) it.note = v; else delete it.note;
+    todoSave();
+  });
+  $("#tn-title").addEventListener("change", todoNoteCommitTitle);
+  $("#tn-title").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); todoNoteCommitTitle(); $("#tn-note").focus(); }
+  });
+  $("#todo-btn").addEventListener("click", () => { hideTip(); todoSetOpen(!TODO.open); });
+  const go = (off) => { hideTip(); TODO.edit.clear(); TODO.drafts = {}; TODO.off = off; renderTodo(); };
+  // 追加の欄の書きかけを項目にする
+  const addDraft = (date) => {
+    const v = (TODO.drafts[date] || "").trim();
+    delete TODO.drafts[date];
+    if (v) TODO.items.push({ id: todoId(), text: v, done: false, date });
+    return !!v;
+  };
+  body.addEventListener("change", (e) => {
+    if (e.target.classList.contains("todo-name")) {   // 編集状態での名前の書き換え。空にしたときは元のまま
+      const it = itemOf(e.target), v = e.target.value.trim();
+      if (!it) return;
+      if (v) it.text = v;
+      e.target.value = it.text;
+      todoSave();
+      return;
+    }
+    const it = e.target.type === "checkbox" ? itemOf(e.target) : null;
+    if (!it) return;
+    it.done = e.target.checked;
+    todoSave(); renderTodo();
+    const li = [...body.querySelectorAll(".todo-item")].find((n) => n.dataset.id === it.id);
+    if (li) $("input", li).focus({ preventScroll: true });
+  });
+  body.addEventListener("click", (e) => {
+    const t = e.target;
+    if (t.closest(".todo-edit-btn")) {
+      // 編集マーク（先頭の日の右上に1つだけ）: 見えている日をまとめて編集状態にする（追加の欄が出て、名前を直接書き換えられる）。もう一度押すと終える
+      hideTip();
+      const dates = [...body.querySelectorAll(".todo-day")].map((d) => d.dataset.date);
+      if (dates.some((d) => TODO.edit.has(d))) { dates.forEach((d) => { TODO.edit.delete(d); addDraft(d); }); todoSave(); renderTodo(); pencil()?.focus({ preventScroll: true }); return; }
+      dates.forEach((d) => TODO.edit.add(d));
+      renderTodo();
+      const inp = body.querySelector(".todo-in");
+      if (inp) { inp.focus({ preventScroll: true }); inp.scrollIntoView({ block: "nearest" }); }
+    } else if (t.closest(".todo-fold")) {
+      hideTip(); todoSetOpen(false);
+    } else if (t.closest(".todo-prev")) {
+      go(TODO.off - 1);
+    } else if (t.closest(".todo-next")) {
+      go(TODO.off + 1);
+    } else if (t.closest(".todo-today")) {
+      go(0);
+    } else if (t.closest(".todo-sweep")) {
+      const date = t.closest(".todo-day").dataset.date;
+      TODO.items = TODO.items.filter((x) => !(x.date === date && x.done));
+      change();
+    } else if (t.closest(".todo-copy")) {
+      // 終わらなかったものを次の日にも入れる（元は残す）
+      const it = itemOf(t), to = it && addDays(it.date, 1);
+      if (!it) return;
+      if (TODO.items.some((x) => x.date === to && !x.done && x.text === it.text)) { toast(`${dayName(to) || dayDate(to)}にもう入ってる`); return; }
+      TODO.items.push({ id: todoId(), text: it.text, done: false, date: to, ...(it.note ? { note: it.note } : {}) });   // メモも一緒に写す
+      change();
+    } else if (t.closest(".todo-del")) {
+      const it = itemOf(t);
+      if (it) { TODO.items = TODO.items.filter((x) => x !== it); change(); }
+    } else if (t.closest(".todo-item") && !t.closest("input, button")) {
+      // 項目（文字や余白）をクリックすると、その項目のメモが右に開く。編集状態の日は名前を直す欄なので開かない
+      const li = t.closest(".todo-item");
+      if (li.querySelector(".todo-name")) return;
+      if (TODO.noteId !== li.dataset.id) openTodoNote(li.dataset.id);
+      else if (performance.now() - TODO.noteAt > 400) closeTodoNote();   // 開いている項目をもう一度押すと閉じる（開いた直後のダブルクリックは無視）
+    }
+  });
+  // 追加の欄: Enter で足して、欄は残るので次々打てる。Esc で編集を終える（見えている日すべての書きかけは捨てる）
+  body.addEventListener("input", (e) => { if (e.target.classList.contains("todo-in")) TODO.drafts[e.target.dataset.date] = e.target.value; });
+  body.addEventListener("keydown", (e) => {
+    const inp = e.target;
+    const isAdd = inp.classList.contains("todo-in"), isName = inp.classList.contains("todo-name");
+    if (!isAdd && !isName) return;
+    const date = isAdd ? inp.dataset.date : inp.closest(".todo-day").dataset.date;
+    if (e.key === "Escape") {
+      e.preventDefault(); e.stopPropagation();
+      if (isName) { const it = itemOf(inp); if (it) inp.value = it.text; }   // 書きかけの書き換えは戻す
+      TODO.edit.clear(); TODO.drafts = {};
+      renderTodo();
+      pencil()?.focus({ preventScroll: true });
+      return;
+    }
+    if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+    e.preventDefault();
+    if (isName) { inp.dispatchEvent(new Event("change", { bubbles: true })); [...body.querySelectorAll(".todo-in")].find((n) => n.dataset.date === date)?.focus({ preventScroll: true }); return; }
+    if (!addDraft(date)) return;
+    todoSave(); renderTodo();
+    [...body.querySelectorAll(".todo-in")].find((n) => n.dataset.date === date)?.scrollIntoView({ block: "nearest" });
+  });
+  // 項目をドラッグして、落とした位置に入れる。同じ日の並び替えも、別の日へ移すのも同じ操作。
+  // 項目の上半分なら手前、下半分なら後ろに入り、その位置に線が出る。別の日の何もないところに落とすとその日の末尾に入る。
+  // 未完了と完了済みは一覧で分かれて出るので、グループが違う項目の上は「項目に落とした」扱いにしない（同じ日なら何も起きない）
+  let dragId = null;
+  const dragged = () => (dragId ? TODO.items.find((x) => x.id === dragId) : null);
+  const spot = (e) => {
+    const it = dragged(), day = e.target.closest ? e.target.closest(".todo-day") : null;
+    if (!it || !day) return null;
+    const li = e.target.closest(".todo-item"), t = li && li.dataset.id !== it.id ? TODO.items.find((x) => x.id === li.dataset.id) : null;
+    if (!t || t.done !== it.done) return { day, li: null, target: null, before: false };
+    const r = li.getBoundingClientRect();
+    return { day, li, target: t, before: e.clientY < r.top + r.height / 2 };
+  };
+  const markDrop = (s) => {
+    const it = dragged();
+    body.querySelectorAll(".todo-day").forEach((d) => d.classList.toggle("drop", !!(s && it && !s.target && d === s.day && d.dataset.date !== it.date)));
+    body.querySelectorAll(".drop-before, .drop-after").forEach((n) => n.classList.remove("drop-before", "drop-after"));
+    if (s && s.li) s.li.classList.add(s.before ? "drop-before" : "drop-after");
+  };
+  body.addEventListener("dragstart", (e) => {
+    const li = e.target.closest ? e.target.closest(".todo-item") : null;
+    if (!li) { e.preventDefault(); return; }
+    dragId = li.dataset.id;
+    hideTip();
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", dragId);
+    li.classList.add("dragging");
+  });
+  body.addEventListener("dragover", (e) => {
+    const s = spot(e);
+    if (!s) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    markDrop(s);
+  });
+  body.addEventListener("dragleave", (e) => { if (!body.contains(e.relatedTarget)) markDrop(null); });
+  body.addEventListener("drop", (e) => {
+    const s = spot(e), it = dragged();
+    markDrop(null);
+    if (!s || !it) return;
+    e.preventDefault();
+    dragId = null;
+    const date = s.day.dataset.date;
+    if (!s.target && date === it.date) return;   // 同じ日の何もないところに落としても動かさない
+    TODO.items = TODO.items.filter((x) => x !== it);
+    it.date = date;
+    if (s.target) { const i = TODO.items.indexOf(s.target); TODO.items.splice(s.before ? i : i + 1, 0, it); }
+    else TODO.items.push(it);
+    change();
+  });
+  body.addEventListener("dragend", () => {
+    dragId = null;
+    markDrop(null);
+    body.querySelectorAll(".dragging").forEach((n) => n.classList.remove("dragging"));
+  });
+  // 別の窓で変えたら、こちらにも反映する。日付をまたいだら今日の位置を取り直す
+  window.addEventListener("storage", (e) => {
+    if (e.key === "ade:todos" && !todoTyping()) { todoLoad(); renderTodo(); }
+  });
+  setInterval(() => { if (todayKey() !== TODO.day && !todoTyping()) renderTodo(); }, 30000);
+}
+
 function wire() {
   wireTips();
   const listClick = (e) => {
@@ -1549,6 +2236,16 @@ function wire() {
       if (a === "delete") deleteSession(row.dataset.sid);
       else if (a === "hide" || a === "show") setHidden([key], a === "hide");
       else setArchived(row.dataset.sid, a === "archive");
+      return;
+    }
+    const tw = e.target.closest("[data-twist]");
+    if (tw) {
+      const k = tw.dataset.twist;
+      const open = tw.classList.contains("open");
+      S.treeOpen.delete(k); S.treeShut.delete(k);
+      (open ? S.treeShut : S.treeOpen).add(k);
+      for (const [n, set] of [["treeOpen", S.treeOpen], ["treeShut", S.treeShut]]) LS.set(n, [...set].slice(-300));
+      renderList();
       return;
     }
     const gt = e.target.closest("[data-grp]");
@@ -1666,12 +2363,6 @@ function wire() {
     e.preventDefault();
     openMenu(S.sel, e.clientX, e.clientY);
   });
-  $("#btn-more").addEventListener("click", (e) => {
-    e.stopPropagation();
-    if (!$("#menu").hidden) { closeMenu(); return; }
-    const r = $("#btn-more").getBoundingClientRect();
-    openMenu(S.sel, r.right, r.bottom + 4, true);
-  });
   $("#menu").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-i]");
     if (!b) return;
@@ -1685,27 +2376,20 @@ function wire() {
     if (e.key === "ArrowDown") { e.preventDefault(); bs[(i + 1) % bs.length].focus(); }
     if (e.key === "ArrowUp") { e.preventDefault(); bs[(i - 1 + bs.length) % bs.length].focus(); }
   });
-  document.addEventListener("mousedown", (e) => { if (!e.target.closest("#menu") && !e.target.closest("#btn-more, #btn-settings, .dd")) closeMenu(); });
+  document.addEventListener("mousedown", (e) => { if (!e.target.closest("#menu") && !e.target.closest("#btn-settings, .dd")) closeMenu(); });
   window.addEventListener("blur", closeMenu);
   window.addEventListener("resize", closeMenu);
   $("#list").addEventListener("scroll", closeMenu);
   $("#scroller").addEventListener("scroll", closeMenu);
-
-  const q = $("#q");
-  q.addEventListener("input", () => { S.q = q.value; renderList(); });
-  q.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") { q.value = ""; S.q = ""; renderList(); q.blur(); }
-    if (e.key === "Enter" && S.order.length) { select(S.order[0]); }
-  });
 
   $("#btn-new").addEventListener("click", openNew);
   $("#btn-new2").addEventListener("click", openNew);
   $("#dlg-new").addEventListener("click", (e) => {
     if (e.target === $("#dlg-new") || e.target.closest("[data-close]")) { closeNew(); return; }
     const f = e.target.closest("[data-folder]");
-    if (f) { $("#n-folder").value = f.dataset.folder; renderFolders(); $("#n-text").focus(); }
+    if (f) { $("#n-folder").value = f.dataset.folder; folderTouched = false; renderFolders(); $("#n-text").focus(); }
   });
-  $("#n-folder").addEventListener("input", renderFolders);
+  $("#n-folder").addEventListener("input", () => { folderTouched = true; renderFolders(); });
   $("#n-go").addEventListener("click", goNew);
   $("#n-text").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); goNew(); }
@@ -1786,20 +2470,46 @@ function wire() {
     if (e.target === $("#dlg-hidden") || e.target.closest("[data-close]")) closeHidden();
   });
 
+  $("#dlg-btw").addEventListener("click", (e) => {
+    if (e.target === $("#dlg-btw") || e.target.closest("[data-close]")) closeBtw();
+  });
+  $("#btw-copy").addEventListener("click", () => copy($("#dlg-btw")._answer || "", "答え"));
+
+  $("#scroller").addEventListener("mouseup", () => setTimeout(askShow, 0));
+  $("#scroller").addEventListener("scroll", () => {
+    if (document.activeElement !== $("#ask-q") && !$("#ask-q").value) askHide();
+  });
+  document.addEventListener("mousedown", (e) => { if (!e.target.closest("#ask")) askHide(); });
+  $("#ask-q").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); askSubmit(); }
+  });
+  document.addEventListener("keydown", (e) => {
+    // 質問欄が出ているとき、文字を打ち始めたらそのまま質問欄に入る（日本語入力の最初のキーも含む）
+    if ($("#ask").hidden || document.activeElement === $("#ask-q")) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const t = e.target;
+    if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+    if (e.key.length === 1 || e.key === "Process" || e.keyCode === 229) $("#ask-q").focus();
+  }, true);
+
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !$("#dlg-confirm").hidden) { $("#dlg-confirm")._cancel(); return; }
+    if (e.key === "Escape" && !$("#dlg-todo").hidden) { if (!e.isComposing) closeTodoNote(); return; }
     if (e.key === "Escape" && !$("#lightbox").hidden) { closeLightbox(); return; }
+    if (e.key === "Escape" && !$("#dlg-btw").hidden) { closeBtw(); return; }
+    if (e.key === "Escape" && !$("#ask").hidden) { askHide(); return; }
     if (e.key === "Escape" && !$("#dlg-hidden").hidden) { closeHidden(); return; }
     if (e.key === "Escape" && !$("#dlg-settings").hidden) { closeSettings(); return; }
     if (e.key === "Escape" && !$("#menu").hidden) { closeMenu(); return; }
     if (e.key === "Escape" && !$("#dlg-new").hidden) { closeNew(); return; }
     if (e.key === "Escape" && !$("#dlg-login").hidden) { closeLogin(); return; }
+    if (e.key === "Escape" && TODO.open && $("#todo").contains(document.activeElement)) { todoSetOpen(false); return; }   // 最初から開いているので、Todo の中にいるときだけ閉じる
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") { e.preventDefault(); setSideOpen($("#app").classList.contains("side-closed")); return; }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setSideOpen(true); q.focus(); q.select(); return; }
     if (e.altKey && e.key === "ArrowUp") { e.preventDefault(); move(-1); return; }
     if (e.altKey && e.key === "ArrowDown") { e.preventDefault(); move(1); return; }
     if (e.altKey && e.key.toLowerCase() === "n") { e.preventDefault(); openNew(); }
   });
+  wireTodo();
   setInterval(tick, 1000);
 }
 

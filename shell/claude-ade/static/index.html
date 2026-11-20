@@ -19,10 +19,16 @@
         <button id="btn-side-close" class="icon-btn" data-tip="パネルを閉じる（Ctrl+B）" aria-label="パネルを閉じる"><svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 4.5v11" stroke="currentColor" stroke-width="1.5"/></svg></button>
       </div>
     </div>
-    <div class="search">
-      <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><circle cx="9" cy="9" r="5.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M13.2 13.2 17 17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-      <input id="q" type="search" placeholder="検索" autocomplete="off" spellcheck="false">
-      <kbd>Ctrl K</kbd>
+    <div id="todo" class="todo open">
+      <div class="todo-head" inert>
+        <button id="todo-btn" class="todo-bar" type="button" aria-expanded="true" aria-controls="todo-panel">
+          <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M3.5 5.5 5 7l2.2-2.4M3.5 10.5 5 12l2.2-2.4M3.5 15.5 5 17l2.2-2.4M10 6h6.5M10 11h6.5M10 16h6.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Todo</span><span id="todo-badge" class="todo-badge" hidden></span>
+        </button>
+      </div>
+      <div id="todo-panel" class="todo-panel">
+        <div class="todo-clip"><div class="todo-card"><div id="todo-body" class="todo-body"></div></div></div>
+      </div>
     </div>
     <nav id="list" aria-label="セッション"></nav>
     <div class="side-foot">
@@ -52,9 +58,9 @@
         <p id="empty-stats"></p>
         <button id="btn-new2" class="primary">新しい会話を始める</button>
         <ul class="keys">
-          <li><kbd>Ctrl</kbd><kbd>K</kbd> 検索</li>
           <li><kbd>Alt</kbd><kbd>↑</kbd><kbd>↓</kbd> セッションを移る</li>
           <li><kbd>Alt</kbd><kbd>N</kbd> 新しい会話</li>
+          <li><kbd>/btw</kbd> 会話に残さない質問</li>
         </ul>
       </div>
     </section>
@@ -67,11 +73,6 @@
             <h2 id="h-title" data-tip="クリックで名前を変える"></h2>
             <input id="h-title-edit" hidden maxlength="80" aria-label="名前">
           </div>
-        </div>
-        <div class="head-actions">
-          <button id="btn-more" class="icon-btn" data-tip="その他" aria-label="その他" aria-haspopup="menu">
-            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><circle cx="4.5" cy="10" r="1.4" fill="currentColor"/><circle cx="10" cy="10" r="1.4" fill="currentColor"/><circle cx="15.5" cy="10" r="1.4" fill="currentColor"/></svg>
-          </button>
         </div>
       </header>
 
@@ -128,7 +129,7 @@
     <label class="field-label" for="n-folder">フォルダ</label>
     <input id="n-folder" class="field" spellcheck="false" autocomplete="off" placeholder="~/project/...">
     <div id="n-folders" class="folders"></div>
-    <label class="field-label" for="n-name">名前</label>
+    <label class="field-label" for="n-name">名前<span class="opt">任意</span></label>
     <input id="n-name" class="field" maxlength="80" autocomplete="off">
     <label class="field-label" for="n-text">最初の指示</label>
     <textarea id="n-text" class="field" rows="4" placeholder="Ctrl+Enter で始める"></textarea>
@@ -233,6 +234,35 @@
   </div>
 </div>
 
+<div id="dlg-btw" class="modal" hidden>
+  <div class="modal-card small wide btw" role="dialog" aria-modal="true" aria-labelledby="btw-title">
+    <div class="modal-head">
+      <h3 id="btw-title">btw</h3>
+      <button class="icon-btn" data-close aria-label="閉じる">
+        <svg viewBox="0 0 20 20" width="16" height="16"><path d="M5 5l10 10M15 5 5 15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <div id="btw-q" class="btw-q"></div>
+    <div id="btw-a" class="btw-a md"></div>
+    <div class="modal-row">
+      <div class="grow"></div>
+      <button id="btw-copy" class="ghost" hidden>コピー</button>
+      <button class="ghost" data-close>閉じる</button>
+    </div>
+  </div>
+</div>
+
+<div id="dlg-todo" class="tn-pop" role="dialog" aria-labelledby="tn-day" hidden>
+  <div class="tn-head">
+    <span id="tn-day" class="tn-day"></span>
+    <button class="icon-btn" data-close aria-label="閉じる" data-tip="閉じる（Esc）">
+      <svg viewBox="0 0 20 20" width="14" height="14"><path d="M5 5l10 10M15 5 5 15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+    </button>
+  </div>
+  <input id="tn-title" class="tn-title" maxlength="200" autocomplete="off" spellcheck="false" aria-label="やること">
+  <textarea id="tn-note" class="tn-note" placeholder="メモを書く（自動で保存される）" aria-label="メモ" spellcheck="false"></textarea>
+</div>
+
 <div id="dlg-confirm" class="modal" hidden>
   <div class="modal-card small" role="alertdialog" aria-modal="true" aria-labelledby="cf-title" aria-describedby="cf-body">
     <h3 id="cf-title" class="cf-title"></h3>
@@ -246,6 +276,10 @@
 </div>
 
 <div id="menu" class="menu" role="menu" hidden></div>
+<div id="ask" class="ask" hidden>
+  <div id="ask-quote" class="ask-quote"></div>
+  <input id="ask-q" class="ask-input" autocomplete="off" maxlength="2000" placeholder="この部分について質問" aria-label="選んだ部分について質問">
+</div>
 <div id="lightbox" class="lightbox" hidden><img alt=""></div>
 <div id="toast" role="status" aria-live="polite"></div>
 <div id="tip" role="tooltip" hidden></div>

@@ -5,7 +5,9 @@
   python3 server.py            127.0.0.1:47800 で待ち受ける（CLAUDE_ADE_PORT で変更）
 
 一覧の中身は ../claude-sessions/claude_sessions.py の collect() と同じ（Node を起動せず読むだけ）。
-指示は 1 回ごとに `claude -p --resume <id>` を起動し、返答が終わったらプロセスも終わる（常駐させない）。
+指示は VSCode 拡張と同じく、会話ごとに claude を1本常駐させて送る（-p を付けず stream-json で入出力し、
+次の指示も同じプロセスの stdin へ）。プロセスは ADE で最初に送ったときに起動し、アーカイブ・削除・
+動きがないまま一覧の Archive に落ちる時間（12時間）・サーバー停止で閉じる。停止は interrupt で返答だけ止める。
 VSCode やターミナルで開いたままのセッションへ送るときは --fork-session で分岐させ、同じ会話ファイルに
 2 か所から書かないようにする。
 
@@ -63,6 +65,8 @@ EFFORTS = {"", "low", "medium", "high", "xhigh", "max"}
 CHILD_ENV_DROP = {"CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_CODE_ENTRYPOINT",
                   "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_CHILD_SESSION",
                   "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_EXECPATH", "AI_AGENT"}
+
+INTERRUPTED = {"[Request interrupted by user]", "[Request interrupted by user for tool use]"}  # 止めたときの印
 
 hub = threading.Condition()  # 返答の途中経過が動いたら notify_all
 
@@ -141,6 +145,10 @@ def short_path(p: str) -> str:
     return "~" + p[len(h):] if p == h or p.startswith(h + "/") else p
 
 
+# 長い文を貼り付けると claude が <pasted_content id="…"> で囲んで残す（ADE から子セッションへ送った長文も同じ）
+_paste_re = re.compile(r'\n?</?pasted_content(?: id="[^"]*")?>\n?')
+
+
 def user_text(s: str) -> tuple[str | None, str]:
     m = _cmd_re.search(s)
     if m:
@@ -149,7 +157,7 @@ def user_text(s: str) -> tuple[str | None, str]:
     m = _bash_re.search(s)
     if m:
         return "command", "! " + m.group(1).strip()
-    s = _drop_re.sub("", s).strip()
+    s = _paste_re.sub("\n", _drop_re.sub("", s)).strip()
     return ("user", s) if s else (None, "")
 
 
@@ -227,7 +235,7 @@ def parse_obj(o: dict, meta: dict) -> list[dict]:
         meta["branch"] = o["gitBranch"]
     if o.get("entrypoint"):
         meta.setdefault("entry", o["entrypoint"])
-    if o.get("isSidechain"):
+    if o.get("isSidechain") and not meta.get("sub"):  # 親の会話に混ざった横道の行は出さない（サブエージェントのファイルでは本筋）
         return []
     ts, uid = o.get("timestamp") or "", o.get("uuid") or ""
     if t == "attachment":
@@ -261,6 +269,10 @@ def parse_obj(o: dict, meta: dict) -> list[dict]:
                 continue
             bt = b.get("type")
             if bt == "text":
+                if str(b.get("text", "")).strip() in INTERRUPTED:
+                    # 止めたときに claude が書く印。指示の吹き出しではなく区切りとして出す
+                    out.append({"k": "divider", "text": "中断した", "ts": ts, "id": uid + ":i"})
+                    continue
                 kind, txt = user_text(b.get("text", ""))
                 if kind == "command":
                     out.append({"k": "command", "text": txt, "ts": ts, "id": uid + ":c"})
@@ -357,7 +369,7 @@ def load_transcript(path: str) -> dict:
         nl = data.find(b"\n")
         data, start, truncated = data[nl + 1:], start + nl + 1, True
     cut = data.rfind(b"\n") + 1
-    meta: dict = {}
+    meta: dict = {"sub": True} if os.sep + "subagents" + os.sep in path else {}
     entries = parse_chunk(data[:cut], meta)
     if len(entries) > MAX_ENTRIES:
         entries, truncated = entries[-MAX_ENTRIES:], True
@@ -378,7 +390,7 @@ def read_more(path: str, offset: int) -> tuple[list[dict], int, dict] | None:
         f.seek(offset)
         data = f.read(min(size - offset, 8_000_000))
     cut = data.rfind(b"\n") + 1
-    meta: dict = {}
+    meta: dict = {"sub": True} if os.sep + "subagents" + os.sep in path else {}
     return parse_chunk(data[:cut], meta), offset + cut, meta
 
 
@@ -478,7 +490,7 @@ def recent_sessions(exclude: set[str], gui: dict) -> list[dict]:
     return out
 
 
-# ---------------------------------------------------------------- 指示を送る（claude -p を 1 回ずつ起動）
+# ---------------------------------------------------------------- 指示を送る（会話ごとに常駐する claude へ stdin で送る）
 
 runs: dict[str, "Run"] = {}
 runs_lock = threading.Lock()
@@ -536,43 +548,126 @@ def queue_rekey(src: str, dst: str) -> None:
             queue_notes[dst] = queue_notes.pop(src)
 
 
-def stdin_payload(text: str, images: list[dict] | None) -> bytes:
-    """画像がなければ文字だけ。あれば stream-json 入力の1行（画像ブロック＋本文）"""
-    if not images:
-        return text.encode("utf-8")
-    content: list[dict] = [{"type": "image", "source": {"type": "base64", "media_type": im["media_type"],
-                                                         "data": im["data"]}} for im in images]
-    if text:
-        content.append({"type": "text", "text": text})
+def user_line(text: str, images: list[dict] | None) -> bytes:
+    """stream-json 入力の1行（画像ブロック＋本文）"""
+    content: list[dict] | str = text
+    if images:
+        content = [{"type": "image", "source": {"type": "base64", "media_type": im["media_type"], "data": im["data"]}}
+                   for im in images] + ([{"type": "text", "text": text}] if text else [])
     line = json.dumps({"type": "user", "message": {"role": "user", "content": content}}, ensure_ascii=False)
     return (line + "\n").encode("utf-8")
 
 
+# 一覧の Active と同じ長さ。これだけ動きがない会話のプロセスは閉じる（VSCode でタブを閉じたのと同じ扱い）
+IDLE_CLOSE_SEC = int(os.environ.get("CLAUDE_ADE_IDLE_CLOSE") or 12 * 3600)
+own_pids: set[int] = set()   # この画面が起動した claude（閉じている途中のものも含む）
+
+
 class Run:
-    def __init__(self, key: str, args: list[str], cwd: str, text: str, model: str, images: list[dict] | None = None):
+    """会話1本ぶんの常駐プロセス（VSCode 拡張のタブ1つと同じ）。stream-json で入出力し、指示は stdin に1行ずつ送る。
+    返答（ターン）ごとに state などを作り直し、返答が終わってもプロセスは残す"""
+
+    def __init__(self, key: str, args: list[str], cwd: str, model: str, effort: str):
         self.key = self.sid = key
-        self.text = text
+        self.cwd = cwd
         self.forked_to = ""
+        self.want_model = model      # 画面で選んだもの（"" は Claude の設定に従う）
+        self.want_effort = effort
+        self.model = model           # 実際のモデル名（init で分かる）
+        self.text = ""
+        self.started = time.time()
+        self.ended = 0.0
+        self.partial = ""
+        self.activity = "起動中"
+        self.state = "idle"          # idle（返答していない）/ running / done / error / stopped
+        self.error = ""
+        self.result: dict | None = None
+        self.version = 0
+        self.alive = True
+        self.stopping = False
+        self.close_when_done = False
+        self.last_used = time.time()
+        self.file_size = -1          # 返答が終わって少し後の会話ファイルの大きさ。外で書き足されたかを見る
+        self.prompt: dict | None = None   # claude からの確認待ち（許可・選択式の質問）。画面がカードにして答える
+        self._stderr: list[str] = []
+        self._wlock = threading.Lock()
+        self._waits: dict[str, list] = {}
+        self.proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, start_new_session=True, env=child_env())
+        own_pids.add(self.proc.pid)
+        threading.Thread(target=self._read, daemon=True).start()
+        threading.Thread(target=self._read_err, daemon=True).start()
+        self.control({"subtype": "initialize"}, wait=0)
+
+    # -- 書く
+    def _write(self, data: bytes) -> bool:
+        with self._wlock:
+            try:
+                self.proc.stdin.write(data)
+                self.proc.stdin.flush()
+                return True
+            except (OSError, ValueError):
+                return False
+
+    def control(self, req: dict, wait: float = 5.0) -> dict | None:
+        """control_request を送る。wait 秒まで返事を待ち、response を返す（待たないときは None）"""
+        rid = uuid.uuid4().hex[:12]
+        slot: list = [threading.Event(), None]
+        if wait:
+            self._waits[rid] = slot
+        line = json.dumps({"type": "control_request", "request_id": rid, "request": req}) + "\n"
+        if not self._write(line.encode("utf-8")) or not wait:
+            self._waits.pop(rid, None)
+            return None
+        slot[0].wait(wait)
+        self._waits.pop(rid, None)
+        return slot[1]
+
+    def send(self, text: str, model: str, effort: str, images: list[dict] | None = None) -> None:
+        """指示を1つ送り、返答を始める。モデルと effort が前と違えば先に切り替える"""
+        self.text = text
         self.started = time.time()
         self.ended = 0.0
         self.partial = ""
         self.activity = "考え中"
         self.state = "running"
         self.error = ""
-        self.result: dict | None = None
-        self.model = model
-        self.version = 0
-        self._stderr: list[str] = []
-        self.proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, start_new_session=True, env=child_env())
-        try:
-            self.proc.stdin.write(stdin_payload(text, images))
-            self.proc.stdin.close()
-        except OSError:
-            pass
-        threading.Thread(target=self._read, daemon=True).start()
-        threading.Thread(target=self._read_err, daemon=True).start()
+        self.result = None
+        self.stopping = False
+        self.close_when_done = False
+        self.file_size = -1
+        self.prompt = None
+        self.last_used = time.time()
+        self._stderr.clear()
+        if model != self.want_model and model:
+            self.control({"subtype": "set_model", "model": model})
+            self.want_model = model
+        if effort != self.want_effort and effort:
+            # その会話だけに効く設定として渡す（settings.json には書かない）
+            self.control({"subtype": "apply_flag_settings", "settings": {"effortLevel": effort}})
+            self.want_effort = effort
+        self._bump()
+        if not self._write(user_line(text, images)):
+            self.state = "error"
+            self.error = "claude に指示を渡せなかった（プロセスが終わっている）"
+            self.ended = time.time()
+            self._bump()
 
+    def same_opts(self, model: str, effort: str) -> bool:
+        """このプロセスのまま送れるか。空（Claude の設定に従う）へ戻すのは途中で切り替えられないので立ち上げ直す"""
+        return bool((model == self.want_model or model) and (effort == self.want_effort or effort))
+
+    def stale(self) -> bool:
+        """返答が終わったあと、この画面の外で会話ファイルに書き足されたか"""
+        if self.file_size < 0:
+            return False
+        p = cs.transcript_path(self.sid)
+        try:
+            return bool(p) and os.path.getsize(p) != self.file_size
+        except OSError:
+            return True
+
+    # -- 読む
     def _bump(self) -> None:
         self.version += 1
         notify()
@@ -589,27 +684,47 @@ class Run:
             except ValueError:
                 continue
             if isinstance(o, dict):
-                self._on(o)
+                try:
+                    self._on(o)
+                except Exception as e:  # 1行の読み違いでプロセスごと見失わない
+                    print(f"{time.strftime('%F %T')} claude-ade: 読めない行 {type(e).__name__}: {e}", file=sys.stderr)
         code = self.proc.wait()
-        self.ended = time.time()
+        self.alive = False
+        own_pids.discard(self.proc.pid)
+        for slot in list(self._waits.values()):
+            slot[0].set()
+        self.prompt = None
         if self.state == "running":
-            if self.result and self.result.get("ok"):
-                self.state = "done"
+            self.ended = time.time()
+            self.partial = ""
+            if self.stopping:
+                self.state = "stopped"
             else:
                 self.state = "error"
-                self.error = ((self.result or {}).get("text") or "\n".join(self._stderr[-6:])
-                              or f"claude が終了コード {code} で終わった")
-        self.partial = ""
+                self.error = "\n".join(self._stderr[-6:]) or f"claude が終了コード {code} で終わった"
+            if queues.get(self.sid):
+                queue_notes[self.sid] = "止まったので、待ちの指示は送っていない" if self.state == "stopped" \
+                    else "うまくいかなかったので、待ちの指示は送っていない"
         self._bump()
-        if self.state == "done":
-            drain(self.sid)
-        elif queues.get(self.sid):
-            queue_notes[self.sid] = "止まったので、待ちの指示は送っていない" if self.state == "stopped" \
-                else "うまくいかなかったので、待ちの指示は送っていない"
-            self._bump()
 
     def _on(self, o: dict) -> None:
         t = o.get("type")
+        if t == "control_response":
+            r = o.get("response") or {}
+            slot = self._waits.get(r.get("request_id") or "")
+            if slot:
+                slot[1] = r
+                slot[0].set()
+            return
+        if t == "control_request":
+            self._on_request(o)
+            return
+        if self.state != "running":
+            # 待機中に claude が自分で返答を始めた（ほかのセッションからの依頼が届いたなど）
+            if (t == "command_lifecycle" and o.get("state") == "started") or (t == "system" and o.get("subtype") == "init"):
+                self._begin_unasked()
+            else:
+                return
         if t == "system" and o.get("subtype") == "init":
             sid = o.get("session_id") or ""
             if o.get("model"):
@@ -652,18 +767,146 @@ class Run:
             self.activity = "考え中"
             self._bump()
         elif t == "result":
-            ok = not o.get("is_error") and o.get("subtype") == "success"
-            self.result = {"ok": ok, "cost": o.get("total_cost_usd"), "ms": o.get("duration_ms"),
-                           "turns": o.get("num_turns"), "text": "" if ok else str(o.get("result") or o.get("subtype"))}
-            self._bump()
+            self._finish(o)
 
-    def stop(self) -> None:
-        if self.proc.poll() is not None:
-            return
-        self.state = "stopped"
+    def _begin_unasked(self) -> None:
+        """こちらから送っていないターンが始まった。画面を返答中にする（終わりは result で締める）"""
+        self.text = ""
+        self.started = self.last_used = time.time()
+        self.ended = 0.0
+        self.partial = ""
+        self.activity = "届いた依頼に返答中"
+        self.state = "running"
+        self.error = ""
+        self.result = None
+        self.stopping = False
+        self.file_size = -1
+        self.prompt = None
         self._bump()
 
-        def kill() -> None:
+    def _on_request(self, o: dict) -> None:
+        """claude からの問い合わせ。can_use_tool（許可・選択式の質問）は画面に出して答えを待つ。ほかは断る"""
+        rid = str(o.get("request_id") or "")
+        req = o.get("request") or {}
+        if req.get("subtype") != "can_use_tool" or not rid:
+            self._respond(rid, None, f"ADE では扱えない問い合わせ: {req.get('subtype')}")
+            return
+        name = str(req.get("tool_name") or "")
+        inp = req.get("input") if isinstance(req.get("input"), dict) else {}
+        p = {"id": rid, "tool": name, "label": tool_label(name), "input": inp,
+             "kind": "ask" if name == "AskUserQuestion" else "perm",
+             "title": str(req.get("title") or req.get("description") or ""),
+             "summary": tool_summary(name, inp)[:600], "detail": tool_detail(name, inp)}
+        if name == "AskUserQuestion":
+            qs = []
+            for q in inp.get("questions") or []:
+                if not isinstance(q, dict):
+                    continue
+                qs.append({"question": str(q.get("question") or ""), "header": str(q.get("header") or ""),
+                           "multi": bool(q.get("multiSelect")),
+                           "options": [{"label": str(x.get("label") or ""), "description": str(x.get("description") or "")}
+                                       for x in q.get("options") or [] if isinstance(x, dict)]})
+            p["questions"] = qs
+        if self.state != "running":
+            self._begin_unasked()
+        self.prompt = p
+        self.activity = "質問の答え待ち" if p["kind"] == "ask" else f"{p['label']} の許可待ち"
+        self._bump()
+
+    def _respond(self, rid: str, response: dict | None, error: str = "") -> bool:
+        body = {"subtype": "success", "request_id": rid, "response": response} if response is not None \
+            else {"subtype": "error", "request_id": rid, "error": error}
+        return self._write((json.dumps({"type": "control_response", "response": body}, ensure_ascii=False) + "\n").encode("utf-8"))
+
+    def answer(self, rid: str, allow: bool, answers: dict | None = None, message: str = "") -> None:
+        """確認待ちに答える。許可なら元の入力のまま（質問なら answers を足して）、拒否なら理由を添えて返す"""
+        p = self.prompt
+        if not p or p["id"] != rid:
+            raise ApiError(409, "その確認はもう終わっている")
+        if allow:
+            inp = dict(p["input"])
+            if p["kind"] == "ask":
+                inp["answers"] = answers or {}
+            res = {"behavior": "allow", "updatedInput": inp}
+        else:
+            res = {"behavior": "deny", "message": message or "ユーザーが拒否した"}
+        if not self._respond(rid, res):
+            raise ApiError(409, "claude に答えを渡せなかった（プロセスが終わっている）")
+        self.prompt = None
+        self.activity = "考え中"
+        self._bump()
+
+    def _finish(self, o: dict) -> None:
+        """1回の返答が終わった。プロセスは残し、待ちがあれば次を送る"""
+        ok = not o.get("is_error") and o.get("subtype") == "success"
+        self.result = {"ok": ok, "cost": o.get("total_cost_usd"), "ms": o.get("duration_ms"),
+                       "turns": o.get("num_turns"), "text": "" if ok else str(o.get("result") or o.get("subtype"))}
+        self.ended = self.last_used = time.time()
+        self.partial = ""
+        self.prompt = None
+        if self.stopping:
+            self.state = "stopped"
+        elif ok:
+            self.state = "done"
+        else:
+            self.state = "error"
+            self.error = self.result["text"] or "\n".join(self._stderr[-6:])
+        self.stopping = False
+        self._bump()
+        threading.Timer(2.0, self._note_size, args=(self.ended,)).start()
+        if self.state == "done":
+            drain(self.sid)
+        elif queues.get(self.sid):
+            queue_notes[self.sid] = "止まったので、待ちの指示は送っていない" if self.state == "stopped" \
+                else "うまくいかなかったので、待ちの指示は送っていない"
+            self._bump()
+        if self.close_when_done and self.state != "running" and not queues.get(self.sid):
+            self.close()
+
+    def _note_size(self, ended: float) -> None:
+        if self.state == "running" or self.ended != ended:
+            return
+        p = cs.transcript_path(self.sid)
+        try:
+            self.file_size = os.path.getsize(p) if p else -1
+        except OSError:
+            self.file_size = -1
+
+    # -- 止める・閉じる
+    def stop(self) -> None:
+        """返答だけ止める（VSCode の停止と同じ interrupt）。プロセスは残す。返事が無ければプロセスごと止める"""
+        if self.state != "running" or not self.alive:
+            return
+        self.stopping = True
+        self.activity = "止めている"
+        if self.prompt:  # 確認待ちのまま止めるときは、先に拒否を返す（返さないと claude が待ち続ける）
+            self._respond(self.prompt["id"], {"behavior": "deny", "message": "ユーザーが止めた", "interrupt": True})
+            self.prompt = None
+        self._bump()
+        self.control({"subtype": "interrupt"}, wait=0)
+
+        def fallback() -> None:
+            if self.state == "running" and self.stopping and self.alive:
+                self.kill()
+
+        threading.Timer(8.0, fallback).start()
+
+    def close(self) -> None:
+        """プロセスを閉じる（stdin を閉じると claude は自分で終わる）。返答中なら返答も止める"""
+        if not self.alive:
+            return
+        if self.state == "running":
+            self.stopping = True
+            self.kill()
+            return
+        with self._wlock:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+
+    def kill(self) -> None:
+        def run() -> None:
             for sig, wait in ((signal.SIGINT, 3), (signal.SIGTERM, 3), (signal.SIGKILL, 0)):
                 try:
                     os.killpg(self.proc.pid, sig)
@@ -675,12 +918,13 @@ class Run:
                         return
                     time.sleep(0.1)
 
-        threading.Thread(target=kill, daemon=True).start()
+        threading.Thread(target=run, daemon=True).start()
 
     def brief(self) -> dict:
         return {"sid": self.sid, "key": self.key, "state": self.state, "activity": self.activity,
                 "partial": self.partial, "error": self.error, "started": self.started, "ended": self.ended,
                 "model": self.model, "forked_to": self.forked_to, "result": self.result, "version": self.version,
+                "alive": self.alive, "prompt": self.prompt,
                 "queue": queue_view(self.sid), "queue_note": queue_notes.get(self.sid, "")}
 
 
@@ -690,9 +934,9 @@ def run_for(sid: str) -> Run | None:
 
 
 def run_for_view(sid: str) -> Run | None:
-    """そのセッションの画面に出す返答。分岐して終わった返答は、分岐元の画面には出さない"""
+    """そのセッションの画面に出す返答。分岐して終わった返答は、分岐元の画面には出さない。まだ何も返していないものも出さない"""
     r = run_for(sid)
-    if r and r.forked_to and r.sid != sid and r.state != "running":
+    if r and ((r.forked_to and r.sid != sid and r.state != "running") or r.state == "idle"):
         return None
     return r
 
@@ -702,9 +946,26 @@ def running_ids() -> set[str]:
         return {k for k, r in runs.items() if r.state == "running"}
 
 
-def base_args(model: str, effort: str, images: bool = False) -> list[str]:
-    a = [CLAUDE_BIN, "-p"] + (["--input-format", "stream-json"] if images else []) + [
-        "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+def alive_runs() -> list[Run]:
+    with runs_lock:
+        return list({id(r): r for r in runs.values() if r.alive}.values())
+
+
+def reap_idle() -> None:
+    """動きがないまま IDLE_CLOSE_SEC たった会話のプロセスを閉じる（一覧の Archive に落ちるのと同じ時刻）"""
+    while True:
+        time.sleep(60)
+        now = time.time()
+        for r in alive_runs():
+            if r.state != "running" and not queues.get(r.sid) and now - r.last_used > IDLE_CLOSE_SEC:
+                r.close()
+
+
+def base_args(model: str, effort: str) -> list[str]:
+    # VSCode 拡張と同じ起動の仕方（-p は付けず、stream-json の入出力で常駐させる）
+    # 許可確認と選択式の質問（AskUserQuestion）は stdin/stdout の control_request で受け取り、画面で答える
+    a = [CLAUDE_BIN, "--output-format", "stream-json", "--verbose", "--input-format", "stream-json",
+         "--include-partial-messages", "--permission-prompt-tool", "stdio"]
     if model:
         a += ["--model", model]
     if effort:
@@ -746,24 +1007,188 @@ def check_opts(body: dict) -> tuple[str, str, str, list[dict]]:
     return text, model, effort, images
 
 
-def start_send(sid: str, text: str, model: str, effort: str, images: list[dict]) -> str:
-    """会話 sid に指示を送り始める。戻り値は resume か fork"""
+def others_holding(sid: str) -> list[dict]:
+    """この画面のプロセス以外で、その会話を開いているセッション（VSCode・ターミナル・ほかの claude）"""
+    return [x for x in cs.collect()["sessions"] if x.get("sessionId") == sid and x.get("pid") not in own_pids]
+
+
+# ---------------------------------------------------------------- 子セッション（claude --bg）に直接送る
+# claude --bg の子は自分の画面（TUI）を持つ別プロセスで、--resume で開くと分岐になる。
+# `claude attach <job>` を擬似端末で開き、入力欄に貼り付けて Enter を押してから離れる。
+# 子から見るとユーザー本人の入力（origin: human）になり、作業中なら子の側のキューに入る。
+# 確認待ち（許可・選択式の質問）のときに Enter を押すと、その確認に「はい」で答えてしまうので送らない。
+ATTACH_READY_MAX = 12.0     # 子の画面が出るまで待つ上限（秒）
+ATTACH_CONFIRM_MAX = 8.0    # 子の会話ファイルに届いたと分かるまで待つ上限（秒）
+_PROMPT_MARKS = ("Esc to cancel", "Do you want to proceed", "Would you like to proceed", "Enter to select",
+                 "Enter to confirm", "Tab to amend")
+_ansi_re = re.compile(r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[=>78]")
+attach_lock = threading.Lock()
+
+
+def bg_holder(sid: str) -> dict | None:
+    """その会話を開いている claude --bg の子（ADE 以外）。無ければ None"""
+    for x in others_holding(sid):
+        if x.get("kind") == "bg" and x.get("pid"):
+            return x
+    return None
+
+
+def session_status(pid: int) -> str:
+    try:
+        return str(json.loads((HOME / ".claude" / "sessions" / f"{int(pid)}.json").read_text()).get("status") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+def _delivered(path: Path, start: int, needle: str) -> bool:
+    """子の会話ファイルの start 以降に、needle で始まる指示（直接の発言か作業中のキュー）が書かれたか"""
+    try:
+        with open(path, "rb") as f:
+            f.seek(start)
+            chunk = f.read()
+    except OSError:
+        return False
+    for line in chunk.split(b"\n"):
+        if not line.strip():
+            continue
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        if o.get("type") == "user" and not o.get("isMeta"):
+            c = (o.get("message") or {}).get("content")
+        elif o.get("type") == "attachment" and (o.get("attachment") or {}).get("type") == "queued_command":
+            c = o["attachment"].get("prompt")
+        elif o.get("type") == "queue-operation" and o.get("operation") == "enqueue":
+            # 作業中に打ち込んだ分は、まず子のキューに入った記録が書かれる（本文の行は子が読み込んだときに書かれる）
+            c = o.get("content")
+        else:
+            continue
+        txt = c if isinstance(c, str) else "\n".join(
+            b.get("text", "") for b in (c or []) if isinstance(b, dict) and b.get("type") == "text")
+        if needle in (txt or ""):
+            return True
+    return False
+
+
+def attach_send(holder: dict, sid: str, text: str) -> None:
+    import pty
+    import select
+    import fcntl
+    import struct
+    import termios
+    pid = int(holder["pid"])
+    job = sid[:8]
+    if not (HOME / ".claude" / "jobs" / job).is_dir():
+        raise ApiError(409, "子セッションのジョブが見つからない")
+    if session_status(pid) == "waiting":
+        raise ApiError(409, "子セッションが確認待ち。ターミナルで claude attach " + job + " を開いて答えて")
     path = cs.transcript_path(sid)
     if not path:
         raise ApiError(404, "会話ファイルが見つからない")
-    live = live_sessions().get(sid)
+    path = Path(path)
+    start = path.stat().st_size
+    # 端末の制御文字は貼り付けの区切りを壊すので落とす（改行とタブは残す）
+    body = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text.replace("\r\n", "\n").replace("\r", "\n")).strip()
+    if not body:
+        raise ApiError(400, "送る文字が空")
+    needle = next((ln.strip() for ln in body.split("\n") if ln.strip()), "")[:40]
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
+    env = {**child_env(), "TERM": "xterm-256color"}
+    cwd = holder.get("cwd") if os.path.isdir(str(holder.get("cwd") or "")) else str(HOME)
+    proc = subprocess.Popen([CLAUDE_BIN, "attach", job], stdin=slave, stdout=slave, stderr=slave, cwd=cwd,
+                            env=env, start_new_session=True)
+    os.close(slave)
+    buf = bytearray()
+
+    def pump(sec: float, ready: bool = False) -> None:
+        """sec 秒読む。ready なら入力欄（❯）が見えてから、静かになる（0.4秒）か1.5秒たった時点で戻る。
+        作業中の子は回転する印でずっと書き続けるので、静かになるのだけを待つと上限まで待ってしまう"""
+        end = time.time() + sec
+        last = time.time()
+        seen = 0.0
+        while time.time() < end:
+            r, _, _ = select.select([master], [], [], 0.1)
+            if r:
+                try:
+                    d = os.read(master, 65536)
+                except OSError:
+                    return
+                if not d:
+                    return
+                buf.extend(d)
+                last = time.time()
+                if ready and not seen and "❯" in buf.decode("utf-8", "replace"):
+                    seen = time.time()
+            if ready and seen and (time.time() - last >= 0.4 or time.time() - seen >= 1.5):
+                return
+            if proc.poll() is not None:
+                return
+
+    try:
+        pump(ATTACH_READY_MAX, ready=True)
+        if proc.poll() is not None:
+            raise ApiError(502, "子セッションの画面を開けなかった")
+        screen = _ansi_re.sub("", buf.decode("utf-8", "replace"))
+        if "❯" not in screen:
+            raise ApiError(502, "子セッションの入力欄が見つからなかった")
+        if session_status(pid) == "waiting" or any(m in screen for m in _PROMPT_MARKS):
+            raise ApiError(409, "子セッションが確認待ち。ターミナルで claude attach " + job + " を開いて答えて")
+        os.write(master, b"\x1b[200~" + body.encode() + b"\x1b[201~")
+        pump(0.5)
+        os.write(master, b"\r")
+        end = time.time() + ATTACH_CONFIRM_MAX
+        while time.time() < end:
+            pump(0.4)
+            if _delivered(path, start, needle):
+                return
+        raise ApiError(502, "子セッションに届いたか確かめられなかった（子の画面を確認して）")
+    finally:
+        # 離れるだけ。子のプロセスは止まらない
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except (subprocess.TimeoutExpired, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            os.close(master)
+        except OSError:
+            pass
+
+
+def start_send(sid: str, text: str, model: str, effort: str, images: list[dict]) -> str:
+    """会話 sid に指示を送り始める。この画面のプロセスが残っていればそこへ送る（VSCode のタブと同じ）。
+    無ければ起動する。ほかで開いている会話は分岐させる。戻り値は resume か fork"""
+    path = cs.transcript_path(sid)
+    if not path:
+        raise ApiError(404, "会話ファイルが見つからない")
+    r = run_for(sid)
+    mine = r if r and r.alive and r.sid == sid and r.state != "running" else None
+    others = others_holding(sid)
+    if mine and (others or mine.stale() or not mine.same_opts(model, effort)):
+        # ほかで開かれた・外で書き足された・設定を Claude の既定に戻す → このプロセスの記憶は使わず読み直す
+        mine.close()
+        mine = None
+    if mine:
+        mine.send(text, model, effort, images)
+        return "resume"
     mode = "resume"
-    if live and sid not in running_ids():
-        if live.get("status") == "busy":
+    if others:
+        if any(x.get("status") == "busy" for x in others):
             raise ApiError(409, "VSCode かターミナルで作業中。終わってから送って")
         mode = "fork"
-    cwd = (live or {}).get("cwd") or file_meta(path).get("cwd") or str(HOME)
+    cwd = (others[0] if others else {}).get("cwd") or (r.cwd if r else "") or file_meta(path).get("cwd") or str(HOME)
     if not os.path.isdir(cwd):
         cwd = str(HOME)
-    args = base_args(model, effort, bool(images)) + ["--resume", sid] + (["--fork-session"] if mode == "fork" else [])
-    run = Run(sid, args, cwd, text, model, images)
+    args = base_args(model, effort) + ["--resume", sid] + (["--fork-session"] if mode == "fork" else [])
+    run = Run(sid, args, cwd, model, effort)
     with runs_lock:
         runs[sid] = run
+    run.send(text, model, effort, images)
     store.remember(sid, cwd=cwd)
     return mode
 
@@ -792,6 +1217,18 @@ def api_send(body: dict) -> dict:
     if not UUID_RE.match(sid):
         raise ApiError(400, "セッション ID がおかしい")
     text, model, effort, images = check_opts(body)
+    holder = bg_holder(sid)
+    if holder:
+        # claude --bg の子は分岐させず、子の画面に直接打ち込む（モデル・effort は子の設定のまま）
+        if images:
+            raise ApiError(400, "子セッションには画像を送れない")
+        if not attach_lock.acquire(timeout=20):
+            raise ApiError(409, "ほかの子セッションへの送信中。少し待って")
+        try:
+            attach_send(holder, sid, text)
+        finally:
+            attach_lock.release()
+        return {"ok": True, "mode": "attach"}
     with queue_lock:
         r = run_for(sid)
         if r and r.state == "running":
@@ -842,18 +1279,187 @@ def api_queue(body: dict) -> dict:
 
 def api_new(body: dict) -> dict:
     text, model, effort, images = check_opts(body)
-    cwd = os.path.realpath(os.path.expanduser(str(body.get("cwd") or "").strip() or str(HOME)))
+    cwd = os.path.realpath(os.path.expanduser(str(body.get("cwd") or "").strip() or default_folder()))
     if not os.path.isdir(cwd):
         raise ApiError(400, f"フォルダが無い: {cwd}")
     name = str(body.get("name") or "").strip()[:80]
     sid = str(uuid.uuid4())
-    args = base_args(model, effort, bool(images)) + ["--session-id", sid] + (["--name", name] if name else [])
+    args = base_args(model, effort) + ["--session-id", sid] + (["--name", name] if name else [])
     store.remember(sid, cwd=cwd, name=name or None, created_by="ade")
     store.touch_folder(cwd)
-    run = Run(sid, args, cwd, text, model, images)
+    run = Run(sid, args, cwd, model, effort)
     with runs_lock:
         runs[sid] = run
+    run.send(text, model, effort, images)
     return {"ok": True, "sid": sid}
+
+
+BTW_TIMEOUT = 120
+BTW_MODEL = "sonnet"
+BTW_EFFORT = "medium"
+BTW_CONTEXT_CHARS = 30_000   # 会話の抜粋に使う文字数（新しい側から集める）。0 にすると会話全体を読み込ませる（重い）
+BTW_NOTE = "これは脇道の質問。ツールは使えない。渡された会話の抜粋の中身だけで、短く答える。抜粋に無いことは、無いと言う。"
+BTW_NOTE_FULL = "これは脇道の質問。ツールは使えない。この会話の中身だけで、短く答える。"
+
+
+def _lines_backward(path: str, max_bytes: int = 150_000_000, block: int = 4_000_000):
+    """会話ファイルを後ろから1行ずつ返す。読む量は max_bytes まで。最後に（行, 先頭まで読み切ったか）は返さず、
+    読み切れなかったときは最後の行の後に None を1つ返す"""
+    with open(path, "rb") as f:
+        pos = f.seek(0, 2)
+        carry = b""
+        scanned = 0
+        while pos > 0 and scanned < max_bytes:
+            n = min(block, pos)
+            pos -= n
+            f.seek(pos)
+            parts = (f.read(n) + carry).split(b"\n")
+            scanned += n
+            carry = parts[0]
+            for ln in reversed(parts[1:]):
+                yield ln
+        if pos == 0:
+            yield carry
+        else:
+            yield None
+
+
+def _excerpt_line(e: dict) -> str:
+    k = e.get("k")
+    if k == "user":
+        t = "[ユーザー] " + str(e.get("text") or "")
+    elif k == "say":
+        t = "[アシスタント] " + str(e.get("text") or "")
+    elif k == "tool":
+        t = f"[ツール] {e.get('name') or ''} {e.get('sum') or ''}"
+    elif k == "command":
+        t = "[コマンド] " + str(e.get("text") or "")
+    elif k == "divider":
+        t = "（会話を圧縮した）"
+    else:
+        return ""
+    t = t.strip()
+    return t[:3000] + "…（長いので略）" if len(t) > 3000 else t
+
+
+def btw_excerpt(path: str, budget: int) -> str:
+    """/btw に渡す会話の抜粋。会話ファイルを後ろから読み、発言（user・assistant の本文）とツール呼び出しの
+    1行要約を、新しい側から budget 文字ぶん集める。ツールの結果は入れない。古い部分を省いたときは、
+    最初の指示と、直近の圧縮の要約を頭に付ける"""
+    out: list[str] = []
+    used = 0
+    cut = False
+    summary = ""
+    for ln in _lines_backward(path):
+        if ln is None:          # 読む量の上限で打ち切った
+            cut = True
+            break
+        if not ln.strip() or len(ln) > 6_000_000:
+            continue
+        if cut:                 # 抜粋は集め終わった。あとは圧縮の要約を探すだけ
+            if b'"isCompactSummary":true' in ln:
+                summary = _compact_summary(ln)
+                break
+            continue
+        if b'"isCompactSummary":true' in ln:
+            summary = _compact_summary(ln)
+        for e in reversed(parse_chunk(ln, {})):
+            t = _excerpt_line(e)
+            if not t:
+                continue
+            if out and used + len(t) > budget:
+                cut = True
+                break
+            out.append(t)
+            used += len(t) + 2
+    out.reverse()
+    head: list[str] = []
+    if cut:
+        first = file_meta(path).get("first") or ""
+        if first:
+            head.append("[最初の指示] " + first)
+        if summary.strip():
+            head.append("[圧縮された要約] " + summary.strip()[:5000])
+        head.append("（これより古い発言は省いてある）")
+    return "\n\n".join(head + out)
+
+
+def _compact_summary(raw: bytes) -> str:
+    try:
+        o = json.loads(raw)
+    except ValueError:
+        return ""
+    c = (o.get("message") or {}).get("content")
+    return c if isinstance(c, str) else "\n".join(
+        b.get("text", "") for b in (c or []) if isinstance(b, dict) and b.get("type") == "text")
+
+
+def api_btw(body: dict) -> dict:
+    """/btw 相当。この会話の中身だけで答える脇道の質問。会話には書き足さず、ツールも使わせない。
+    claude -p では /btw が使えないので、別の呼び出しで答えさせる。会話ファイルから新しい側の抜粋を作って
+    渡し（BTW_CONTEXT_CHARS）、モデルと effort は固定（BTW_MODEL・BTW_EFFORT）。返答中の会話にも割り込まない"""
+    sid = str(body.get("sid") or "")
+    if not UUID_RE.match(sid):
+        raise ApiError(400, "セッション ID がおかしい")
+    text = str(body.get("text") or "").strip()
+    if not text:
+        raise ApiError(400, "質問が空")
+    if len(text) > 20_000:
+        raise ApiError(400, "質問が長すぎる")
+    path = cs.transcript_path(sid)
+    if not path:
+        raise ApiError(404, "会話ファイルが見つからない")
+    live = live_sessions().get(sid)
+    cwd = (live or {}).get("cwd") or file_meta(path).get("cwd") or str(HOME)
+    if not os.path.isdir(cwd):
+        cwd = str(HOME)
+    # --tools "" は組み込みのツールを外すだけで、MCP のツール（Playwright・claude.ai のコネクタなど）は残る。
+    # 残ると約5万トークン上乗せされ、使われる恐れもあるので、MCP・スキル・設定（フックと CLAUDE.md の読み込み）も切る
+    base = [CLAUDE_BIN, "-p", "--output-format", "json", "--no-session-persistence", "--tools", "",
+            "--strict-mcp-config", "--disable-slash-commands", "--setting-sources", ""]
+    tail = ["--model", BTW_MODEL, "--effort", BTW_EFFORT]
+    if BTW_CONTEXT_CHARS > 0:
+        args = base + ["--append-system-prompt", BTW_NOTE] + tail
+        prompt = f"次は、会話の新しい部分の抜粋。\n\n{btw_excerpt(path, BTW_CONTEXT_CHARS)}\n\n---\n{text}"
+    else:
+        args = base + ["--resume", sid, "--fork-session", "--append-system-prompt", BTW_NOTE_FULL] + tail
+        prompt = text
+    # 自動メモリ（作業フォルダごとの MEMORY.md）も --setting-sources では切れず、約1万トークン上乗せされるので環境変数で切る
+    env = {**child_env(), "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+    proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, start_new_session=True, env=env)
+    try:
+        out, err = proc.communicate(prompt.encode(), timeout=BTW_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.communicate()
+        raise ApiError(504, "答えが返ってこなかった")
+    try:
+        o = json.loads(out)
+    except ValueError:
+        o = None
+    if not isinstance(o, dict) or o.get("is_error") or not isinstance(o.get("result"), str):
+        why = o.get("result") if isinstance(o, dict) and isinstance(o.get("result"), str) else ""
+        if not why:
+            lines = err.decode("utf-8", "replace").strip().splitlines()
+            why = lines[-1] if lines else ""
+        raise ApiError(502, f"答えを取れなかった: {why}"[:240])
+    return {"ok": True, "answer": o["result"].strip()}
+
+
+def api_answer(body: dict) -> dict:
+    """claude からの確認（許可・選択式の質問）に答える"""
+    sid = str(body.get("sid") or "")
+    r = run_for(sid) if UUID_RE.match(sid) else None
+    if not r or not r.prompt:
+        raise ApiError(409, "確認待ちではない")
+    answers = body.get("answers") if isinstance(body.get("answers"), dict) else {}
+    answers = {str(k)[:2000]: str(v)[:4000] for k, v in list(answers.items())[:20]}
+    r.answer(str(body.get("id") or ""), bool(body.get("allow")), answers, str(body.get("message") or "")[:2000])
+    return {"ok": True}
 
 
 def api_stop(body: dict) -> dict:
@@ -1040,12 +1646,26 @@ def login_status() -> dict:
 
 
 def api_archive(body: dict) -> dict:
-    """開いているセッションを一覧の Archive に移す（画面の上だけ。プロセスはそのまま）。
-    起動し直したら別のプロセスになるので、覚えた pid と違えば Active に戻る"""
+    """開いているセッションを一覧の Archive に移す。VSCode などのプロセスはそのまま（画面の上だけ）。
+    起動し直したら別のプロセスになるので、覚えた pid と違えば Active に戻る。
+    この画面のプロセスは、タブを閉じたのと同じに閉じる（返答中なら返答が終わってから）"""
     sid = str(body.get("sid") or "")
     if not UUID_RE.match(sid):
         raise ApiError(400, "セッション ID がおかしい")
     if body.get("archived"):
+        r = run_for(sid)
+        if r and r.alive and r.sid == sid:
+            store.remember(sid, archived_pid=r.proc.pid)
+            if r.state == "running" or queues.get(sid):
+                r.close_when_done = True
+            else:
+                # claude は終わるときに会話ファイルへ書くので、終わるのを待ってから返す
+                # （画面はこの返事の後の時刻で Archive に入れるので、その書き込みで Active に戻らない）
+                r.close()
+                end = time.time() + 10
+                while r.alive and time.time() < end:
+                    time.sleep(0.1)
+            return {"ok": True, "closing": True}
         live = live_sessions().get(sid)
         if not live or not live.get("pid"):
             raise ApiError(409, "開いているセッションではない")
@@ -1067,7 +1687,13 @@ def api_delete(body: dict) -> dict:
         raise ApiError(400, "セッション ID がおかしい")
     if sid in running_ids():
         raise ApiError(409, "返答中は削除できない。止めてから")
-    if sid in live_sessions():
+    r = run_for(sid)
+    if r and r.alive and r.sid == sid:  # この画面のプロセスは閉じてから消す
+        r.close()
+        end = time.time() + 10
+        while r.alive and time.time() < end:
+            time.sleep(0.1)
+    if others_holding(sid):
         raise ApiError(409, "開いているセッションは削除できない。閉じてから")
     srcs = [p for p in PROJECTS.glob(f"*/{sid}.jsonl") if p.is_file()]
     if not srcs:
@@ -1119,26 +1745,175 @@ def api_restore(body: dict) -> dict:
     return {"ok": True}
 
 
+def default_folder() -> str:
+    proj = HOME / "project"
+    return str(proj if proj.is_dir() else HOME)
+
+
 def folders() -> list[str]:
-    seen: list[str] = []
-
-    def add(p: str) -> None:
-        if p and p not in seen and os.path.isdir(p):
-            seen.append(p)
-
-    for p in store.snapshot()["folders"]:
-        add(p)
+    """新しい会話の候補。~/project とその配下、よく使うフォルダ（会話が2つ以上、または ADE で選んだもの）。
+    並びは ~/project を先頭に、あとは会話の多い順 → 最近 ADE で選んだ順 → 名前順"""
     pay = sessions_payload()
-    for s in pay["live"]:
-        add(s.get("cwd", ""))
-    for s in pay["recent"]:
-        add(s.get("cwd", ""))
+    mru = [p for p in store.snapshot()["folders"] if os.path.isdir(p)]
+    count: dict[str, int] = {}
+    for s in pay["live"] + pay["recent"]:
+        c = s.get("cwd") or ""
+        if c:
+            count[c] = count.get(c, 0) + 1
+    base = default_folder()
+    under: set[str] = set()
     proj = HOME / "project"
     if proj.is_dir():
-        for d in sorted(proj.glob("*/*/.git")):
-            add(str(d.parent))
-    add(str(HOME))
-    return seen[:80]
+        for d in proj.iterdir():
+            if not d.name.startswith(".") and d.is_dir():
+                under.add(str(d))
+        for d in proj.glob("*/*/.git"):
+            under.add(str(d.parent))
+    cand = set(under) | set(mru) | {c for c, n in count.items() if n >= 2}
+    home = str(HOME)
+    cand = {c for c in cand if c not in (base, home) and os.path.isdir(c)
+            and (c.startswith(home + "/") or not re.match(r"/(var/)?tmp(/|$)", c))}
+    rank = {p: i for i, p in enumerate(mru)}
+    out = sorted(cand, key=lambda c: (-count.get(c, 0), rank.get(c, len(rank)), c))
+    return ([base] + out)[:80]
+
+
+# ---------------------------------------------------------------- 親子（サブエージェント・子セッション）
+
+SUB_RE = re.compile(r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})~(a[0-9a-f]{6,40})$")
+SUB_MAX = 30          # 1つの会話にぶら下げるサブエージェントの数（新しい順）
+SUB_RUNNING_SEC = 600  # 終わった印が無く、これより最近まで書かれていたら動いている扱い
+_sub_cache: dict[str, tuple[float, float, list[dict]]] = {}   # フォルダ -> (フォルダの更新時刻, 読んだ時刻, 一覧)
+
+
+def view_path(sel: str) -> str | None:
+    """画面で選んでいるものの会話ファイル。会話は ID、サブエージェントは「親の ID~agentId」"""
+    if UUID_RE.match(sel):
+        return cs.transcript_path(sel)
+    m = SUB_RE.match(sel)
+    if not m:
+        return None
+    parent = cs.transcript_path(m.group(1))
+    if not parent:
+        return None
+    p = os.path.join(parent[:-len(".jsonl")], "subagents", f"agent-{m.group(2)}.jsonl")
+    return p if os.path.isfile(p) else None
+
+
+def subagents_of(sid: str) -> list[dict]:
+    """会話 sid が Agent ツールで起動したサブエージェント（新しい順に SUB_MAX 件）"""
+    p = cs.transcript_path(sid)
+    if not p:
+        return []
+    d = os.path.join(p[:-len(".jsonl")], "subagents")
+    try:
+        mt = os.stat(d).st_mtime
+    except OSError:
+        return []
+    now = time.time()
+    hit = _sub_cache.get(d)
+    if hit and hit[0] == mt and now - hit[1] < 3:   # 動いているかは書き込みの時刻で決まるので、少しずつ読み直す
+        return hit[2]
+    out = []
+    for f in os.listdir(d):
+        if not f.endswith(".jsonl") or not f.startswith("agent-"):
+            continue
+        aid = f[len("agent-"):-len(".jsonl")]
+        if not re.fullmatch(r"a[0-9a-f]{6,40}", aid):
+            continue
+        try:
+            fmt = os.stat(os.path.join(d, f)).st_mtime
+        except OSError:
+            continue
+        meta = {}
+        try:
+            meta = json.loads(Path(d, f"agent-{aid}.meta.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        done = bool(meta.get("finished"))
+        out.append({"id": aid, "sel": f"{sid}~{aid}", "desc": str(meta.get("description") or aid)[:120],
+                    "type": str(meta.get("agentType") or ""), "model": str(meta.get("model") or ""),
+                    "running": not done and now - fmt < SUB_RUNNING_SEC, "updated": fmt})
+    out.sort(key=lambda x: -x["updated"])
+    out = out[:SUB_MAX]
+    _sub_cache[d] = (mt, now, out)
+    return out
+
+
+# 子セッション（claude --bg・team スキルの spawn.sh）の親は、子の側には残らないので、親の会話に残る起動コマンドから引く
+_spawn_cache: dict[str, tuple[int, list[str]]] = {}   # 会話ファイル -> (読んだ位置, 起動コマンド)
+_spawn_lock = threading.Lock()
+
+
+def spawn_commands(path: str) -> list[str]:
+    """会話ファイルの Bash の呼び出しのうち、子セッションを起動したらしいコマンド。前回の続きから読む"""
+    with _spawn_lock:
+        off, cmds = _spawn_cache.get(path, (0, []))
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return cmds
+        if size < off:
+            off, cmds = 0, []
+        if size == off:
+            return cmds
+        cmds = list(cmds)
+        with open(path, "rb") as f:
+            f.seek(off)
+            for ln in f:
+                if not ln.endswith(b"\n"):
+                    break
+                off += len(ln)
+                if b'"name":"Bash"' not in ln or (b"--bg" not in ln and b"spawn.sh" not in ln):
+                    continue
+                try:
+                    o = json.loads(ln)
+                except ValueError:
+                    continue
+                for b in (o.get("message") or {}).get("content") or []:
+                    if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "Bash":
+                        c = str((b.get("input") or {}).get("command") or "")
+                        if "--bg" in c or "spawn.sh" in c:
+                            cmds.append(c[:4000])
+        _spawn_cache[path] = (off, cmds)
+        return cmds
+
+
+def _spawns(cmd: str, name: str) -> bool:
+    n = re.escape(name)
+    return bool(re.search(rf"spawn\.sh\s+\S+\s+['\"]?{n}['\"]?(\s|$)", cmd)
+                or re.search(rf"claude\b[^|;&\n]*\s--bg\b[^|;&\n]*\s(-n|--name)[\s=]['\"]?{n}['\"]?(\s|$)", cmd)
+                or re.search(rf"claude\b[^|;&\n]*\s(-n|--name)[\s=]['\"]?{n}['\"]?[^|;&\n]*\s--bg\b", cmd))
+
+
+def job_parents(jobs: list[dict], parents: list[str]) -> dict[str, str]:
+    """子セッションの ID -> それを起動した会話の ID。親の候補は一覧に出す会話。
+    子はジョブの名前で引く。team スキルで作り直した子は同じ名前の別の会話になるので、名前（custom-title）が同じ会話も引く"""
+    names: dict[str, set[str]] = {}
+    for j in jobs:
+        if j.get("name") and j.get("sessionId"):
+            names.setdefault(j["name"], set()).add(j["sessionId"])
+    for sid in parents:
+        p = cs.transcript_path(sid)
+        t = file_meta(p).get("custom_title") if p else ""
+        if t and t in names:
+            names[t].add(sid)
+    out: dict[str, str] = {}
+    if not names:
+        return out
+    for psid in parents:
+        p = cs.transcript_path(psid)
+        if not p:
+            continue
+        cmds = spawn_commands(p)
+        if not cmds:
+            continue
+        for name, csids in names.items():
+            if any(_spawns(c, name) for c in cmds):
+                for csid in csids:
+                    if csid != psid:
+                        out[csid] = psid
+    return out
 
 
 # ---------------------------------------------------------------- 一覧
@@ -1162,8 +1937,12 @@ def sessions_payload() -> dict:
                 m = file_meta(p) if p else {}
                 s["title"] = m.get("custom_title") or m.get("title") or ""
                 s["first"] = m.get("first") or ""
+            recent = recent_sessions({s["sessionId"] for s in live}, gui)
+            parents = [s["sessionId"] for s in live if s.get("sessionId")] + [r["sessionId"] for r in recent]
             base = {"at": d["at"], "live": live, "jobs": d["jobs"], "links": d["links"],
-                    "recent": recent_sessions({s["sessionId"] for s in live}, gui),
+                    "recent": recent,
+                    "job_parents": job_parents(d["jobs"], parents),
+                    "subagents": {k: subs for k in parents if (subs := subagents_of(k))},
                     "names": {k: v["name"] for k, v in gui.items() if v.get("name")},
                     "ade": [k for k, v in gui.items() if v.get("created_by") == "ade"],
                     "forks": {k: v["forked_from"] for k, v in gui.items() if v.get("forked_from")},
@@ -1171,10 +1950,11 @@ def sessions_payload() -> dict:
                     "folders": snap["folders"], "home": str(HOME)}
             _sess_cache = (time.time(), base)
     with runs_lock:
-        rs = {k: {"state": r.state, "activity": r.activity, "started": r.started, "sid": r.sid}
+        rs = {k: {"state": r.state, "activity": r.activity, "started": r.started, "sid": r.sid, "prompt": bool(r.prompt)}
               for k, r in runs.items()
               if (r.state == "running" or time.time() - r.ended < 5) and not (r.forked_to and k != r.sid)}
-    return {**base, "runs": rs}
+    # この画面が常駐させている claude。一覧では「ほかで開いている」扱いにせず、この画面の会話として出す
+    return {**base, "runs": rs, "ade_pids": sorted(own_pids)}
 
 
 # ---------------------------------------------------------------- HTTP
@@ -1267,7 +2047,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/login":
             return self._json(200, login_status())
         if u.path == "/api/folders":
-            return self._json(200, {"folders": folders(), "home": str(HOME)})
+            return self._json(200, {"folders": folders(), "home": str(HOME), "default": default_folder()})
         if u.path == "/api/transcript":
             return self._transcript(q.get("sid", [""])[0])
         if u.path == "/api/image":
@@ -1308,10 +2088,10 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, im[1], im[0], {"Cache-Control": "private, max-age=3600"})
 
     def _transcript(self, sid: str) -> None:
-        if not UUID_RE.match(sid):
+        if not UUID_RE.match(sid) and not SUB_RE.match(sid):
             return self._json(400, {"error": "セッション ID がおかしい"})
-        p = cs.transcript_path(sid)
-        r = run_for_view(sid)
+        p = view_path(sid)
+        r = run_for_view(sid) if UUID_RE.match(sid) else None
         if not p:
             if r or sid in store.snapshot()["sessions"]:
                 return self._json(200, {"entries": [], "offset": 0, "meta": {}, "truncated": False,
@@ -1323,7 +2103,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, res)
 
     def _stream(self, sid: str, offset: int) -> None:
-        if sid and not UUID_RE.match(sid):
+        if sid and not UUID_RE.match(sid) and not SUB_RE.match(sid):
             return self._json(400, {"error": "セッション ID がおかしい"})
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1349,7 +2129,7 @@ class Handler(BaseHTTPRequestHandler):
                     sess_sig = sig
                     emit("sessions", pay)
             if sid:
-                p = cs.transcript_path(sid)
+                p = view_path(sid)
                 if p:
                     got = read_more(p, offset)
                     if got is None:
@@ -1388,7 +2168,7 @@ class Handler(BaseHTTPRequestHandler):
                      "/api/rename": api_rename, "/api/login": api_login, "/api/login/code": api_login_code,
                      "/api/login/cancel": api_login_cancel, "/api/archive": api_archive,
                      "/api/delete": api_delete, "/api/restore": api_restore,
-                     "/api/queue": api_queue}.get(urlparse(self.path).path)
+                     "/api/queue": api_queue, "/api/btw": api_btw, "/api/answer": api_answer}.get(urlparse(self.path).path)
             if not route:
                 return self._json(404, {"error": "無い"})
             res = route(body)
@@ -1429,12 +2209,11 @@ def main() -> int:
     tmp.replace(info)
 
     def bye(*_):
-        with runs_lock:
-            for r in runs.values():
-                if r.state == "running":
-                    r.stop()
+        for r in alive_runs():
+            r.close()
         threading.Thread(target=srv.shutdown, daemon=True).start()
 
+    threading.Thread(target=reap_idle, daemon=True).start()
     signal.signal(signal.SIGTERM, bye)
     signal.signal(signal.SIGINT, bye)
     print(f"{time.strftime('%F %T')} claude-ade: http://127.0.0.1:{PORT} (pid {os.getpid()})", file=sys.stderr)
