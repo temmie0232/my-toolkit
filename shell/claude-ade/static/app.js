@@ -22,9 +22,18 @@ const S = {
   es: null, esFails: 0,
   q: "",
   seen: LS.get("seen", {}),
+  shelved: LS.get("shelved", {}),  // sid -> 手でアーカイブした時刻。その後に動きがなければ Archive のまま
+  kept: LS.get("kept", {}),        // sid -> 手で Active に戻した時刻。そこから12時間は Active
   drafts: LS.get("drafts", {}),
   open: new Set(),
   closed: new Set(LS.get("closed", [])),
+  hidden: LS.get("hidden", {}),                  // 会話の sid（ジョブは "job:<id>"）-> 非表示にした時刻。その後に動きがあれば出てくる
+  hiddenEntries: [],                             // 非表示にしてある行（設定の「非表示を見る」で出す。一覧の描き直しのたびに作る）
+  grpRows: new Map(),                            // "セクション:プロジェクト" -> { name, rows }（フォルダごとの操作用）
+  grpClosed: new Set(LS.get("grpClosed", [])),  // 折りたたんだプロジェクト（"セクション:プロジェクト"）
+  grpOpen: new Set(),                           // 「さらに N 件」で全部出しているプロジェクト（保存しない）
+  per: LS.get("perGroup", 10),                  // プロジェクトごとに最初に出す件数
+  qImgBad: new Set(),                           // サムネイルを取れなかった待ちの id（以降は「画像 N」の文字で出す）
   sending: false,
   home: "",
 };
@@ -32,14 +41,6 @@ const mdCache = new Map();
 
 // ---------------------------------------------------------------- 小物
 
-function ago(t) {
-  const d = Date.now() / 1000 - t;
-  if (d < 60) return "今";
-  if (d < 3600) return `${Math.floor(d / 60)}分`;
-  if (d < 86400) return `${Math.floor(d / 3600)}時間`;
-  if (d < 172800) return "昨日";
-  return `${Math.floor(d / 86400)}日`;
-}
 function secs(s) {
   s = Math.max(0, Math.floor(s));
   return s < 60 ? `${s}秒` : `${Math.floor(s / 60)}分${String(s % 60).padStart(2, "0")}秒`;
@@ -56,9 +57,10 @@ function short(p) {
   if (!p) return "";
   return S.home && (p === S.home || p.startsWith(S.home + "/")) ? "~" + p.slice(S.home.length) : p;
 }
-const STATUS = { busy: "作業中", waiting: "確認待ち", idle: "待ち", run: "返答中", shell: "シェル", done: "", failed: "失敗" };
 const JOB_DOT = { working: "busy", running: "busy", blocked: "waiting", failed: "failed", done: "hollow", stopped: "hollow" };
-const JOB_LABEL = { working: "作業中", running: "作業中", blocked: "確認待ち", done: "完了", failed: "失敗", stopped: "停止" };
+// 一覧の Active は今の作業の中心だけ。作業中・確認待ち・返答中のもの、または最後の動きからこの時間以内のもの。それ以外は Archive
+const JOB_ACTIVE = new Set(["working", "running", "blocked"]);
+const FRESH_SEC = 12 * 3600;
 
 let toastTimer = 0;
 function toast(msg, action) {
@@ -76,6 +78,63 @@ function toast(msg, action) {
   t.classList.add("show");
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.classList.remove("show"), action ? 6000 : 2600);
+}
+
+// ---------------------------------------------------------------- ツールチップ
+// OS 標準の title の代わり。data-tip を持つ要素にマウスを載せる（またはキーボードで寄る）と、1つの #tip を位置合わせして出す。
+// 最初は少し待ってから出し、隣の要素へ移るときはすぐ切り替える。クリック・スクロール・キー入力・一覧の描き直しで消える
+const TIP = { target: null, pending: null, timer: 0, watch: 0, lastHide: 0 };
+function hideTip() {
+  clearTimeout(TIP.timer);
+  clearInterval(TIP.watch);
+  const el = $("#tip");
+  if (TIP.target) TIP.lastHide = Date.now();
+  el.classList.remove("show");
+  el.hidden = true;
+  TIP.target = TIP.pending = null;
+}
+function showTip(t) {
+  const text = t.dataset.tip;
+  if (!text || !t.isConnected) { TIP.pending = null; return; }
+  const el = $("#tip");
+  el.textContent = text;
+  el.hidden = false;
+  const r = t.getBoundingClientRect();
+  const w = el.offsetWidth, h = el.offsetHeight;
+  const x = Math.min(Math.max(8, r.left + r.width / 2 - w / 2), innerWidth - w - 8);
+  let y = r.bottom + 8;
+  if (y + h > innerHeight - 8) y = r.top - h - 8;
+  el.style.left = `${Math.round(x)}px`;
+  el.style.top = `${Math.round(Math.max(8, y))}px`;
+  requestAnimationFrame(() => el.classList.add("show"));
+  TIP.target = t;
+  TIP.pending = null;
+  clearInterval(TIP.watch);
+  TIP.watch = setInterval(() => { if (!TIP.target || !TIP.target.isConnected) hideTip(); }, 400);  // 一覧が描き直されて要素が消えたら一緒に消す
+}
+function wireTips() {
+  const tipOf = (n) => (n && n.closest ? n.closest("[data-tip]") : null);
+  document.addEventListener("mouseover", (e) => {
+    // title が残っていても OS 標準の表示は出さない（付け替える）
+    const nt = e.target.closest ? e.target.closest("[title]") : null;
+    if (nt && nt.title) { nt.dataset.tip = nt.title; nt.removeAttribute("title"); }
+    const t = tipOf(e.target);
+    if (t && (t === TIP.target || t === TIP.pending)) return;
+    const quick = !!TIP.target || Date.now() - TIP.lastHide < 300;
+    hideTip();
+    if (!t) return;
+    TIP.pending = t;
+    TIP.timer = setTimeout(() => showTip(t), quick ? 0 : 450);
+  });
+  document.addEventListener("mouseout", (e) => { if (!e.relatedTarget) hideTip(); });
+  document.addEventListener("focusin", (e) => {
+    const t = tipOf(e.target);
+    if (t && e.target.matches(":focus-visible")) { hideTip(); showTip(t); }
+  });
+  document.addEventListener("focusout", hideTip);
+  for (const ev of ["mousedown", "keydown", "wheel", "contextmenu"]) document.addEventListener(ev, hideTip, true);
+  window.addEventListener("scroll", hideTip, true);
+  window.addEventListener("blur", hideTip);
 }
 
 async function api(path, body) {
@@ -162,6 +221,8 @@ async function loadUsage(force = false) {
     const u = await api(`/api/usage${force ? "?force=1" : ""}`);
     renderMeter($("#m-5h"), "5時間", u.five_hour);
     renderMeter($("#m-7d"), "7日", u.seven_day);
+    S.claudeModel = u.claude_model || "";
+    S.claudeEffort = u.claude_effort || "";
     const b = $("#btn-account");
     $("#acc-email").textContent = u.email || "";
     b.classList.toggle("has-email", !!u.email);
@@ -330,8 +391,22 @@ function mdc(id, text) {
 
 // ---------------------------------------------------------------- 一覧
 
+// 一時フォルダ（/tmp・/var/tmp）で動いている会話は一覧に出さない（サブエージェントの作業場などが出たり消えたりしてうるさいため）。
+// ホームがその下にある環境は除く。ADE で作った会話と、今開いている会話は隠さない
+function isTempCwd(cwd) {
+  if (!cwd) return false;
+  const home = S.home || "";
+  if (home && (cwd === home || cwd.startsWith(home + "/"))) return false;
+  return /^\/(var\/)?tmp(\/|$)/.test(cwd);
+}
+function visibleData(d) {
+  const mine = new Set(d.ade || []);
+  const keep = (x) => !isTempCwd(x.cwd) || mine.has(x.sessionId) || (!!S.sel && x.sessionId === S.sel);
+  return { ...d, live: d.live.filter(keep), recent: d.recent.filter(keep), jobs: (d.jobs || []).filter(keep) };
+}
+
 function buildItems() {
-  const d = S.data;
+  const d = visibleData(S.data);
   const names = d.names || {};
   const runs = d.runs || {};
   const ours = new Set(Object.values(runs).filter((r) => r.state === "running").map((r) => r.sid));
@@ -347,6 +422,7 @@ function buildItems() {
     });
   }
   const jobSids = new Set((d.jobs || []).map((j) => j.sessionId).filter(Boolean));
+  const jobBySid = new Map((d.jobs || []).filter((j) => j.sessionId).map((j) => [j.sessionId, j]));
   for (const r of d.recent) {
     if (items.has(r.sessionId) || jobSids.has(r.sessionId)) continue;
     items.set(r.sessionId, {
@@ -362,9 +438,23 @@ function buildItems() {
     const r = runs[sid];
     if (r && r.state === "running") { it.status = "run"; it.activity = r.activity; it.updated = Math.max(it.updated || 0, r.started); }
     it.ade = (d.ade || []).includes(sid);
-    // アーカイブしたときと同じプロセスのあいだだけ Archive に出す（開き直したら Active に戻る）
+    // バックグラウンドのセッションは開いているセッションとジョブの両方に載る。一覧は1行にして、確認待ちだけジョブ側の情報を足す
+    const jb = jobBySid.get(sid);
+    if (it.kind === "live" && jb && jb.state === "blocked" && it.status === "idle") { it.status = "waiting"; it.needs = jb.needs || ""; }
+    // 手でアーカイブしたものは、そのプロセスが続くあいだ Archive のまま（開き直したら元に戻る）
     const ap = (d.archived || {})[sid];
-    it.archived = it.kind === "live" && !!ap && Number(ap) === Number(it.pid);
+    // 閉じた会話は画面に覚えた時刻で決める（その後に動きがあれば Archive から出る）
+    const shelved = S.shelved[sid] || 0;
+    it.manual = it.kind === "live" ? !!ap && Number(ap) === Number(it.pid) : shelved > 0 && (it.updated || 0) <= shelved;
+    // Active は作業の中心だけ。作業中・確認待ち・返答中か、最近まで動いていたもの。ジョブが完了・停止・失敗した会話と、しばらく動いていないものは Archive。
+    // 手で Active に戻したものは、動きがなければその時刻から数える（完了したジョブの会話でも戻せる）
+    const finished = !!jb && ["done", "stopped", "failed"].includes(jb.state);
+    const working = it.status === "busy" || it.status === "waiting" || it.status === "run";
+    const kept = S.kept[sid] || 0;
+    const touched = kept > (it.updated || 0);
+    const fresh = Date.now() / 1000 - Math.max(it.updated || 0, kept) < FRESH_SEC;
+    it.active = !it.manual && (working || (touched ? fresh : !finished && fresh));
+    it.archived = !it.active;
   }
   return items;
 }
@@ -375,21 +465,45 @@ function statusDot(st) {
 
 function itemHTML(it, extra = "") {
   const unread = it.sid !== S.sel && it.status !== "busy" && it.status !== "run" && S.seen[it.sid] && it.updated > S.seen[it.sid] + 1;
-  // 一覧は題名だけ。状態・時刻・最後の返答はマウスを載せたときに出す
-  const state = it.status === "run" ? (it.activity || "返答中") : STATUS[it.status] || "";
-  const tip = [it.name, [state, ago(it.updated)].filter(Boolean).join("・"), it.last_assistant || it.last_user || ""].filter(Boolean).join("\n");
-  return `<button class="item ${it.sid === S.sel ? "active" : ""} ${unread ? "unread" : ""} ${extra}" data-sid="${esc(it.sid)}" title="${esc(tip)}">
-    <span class="dot ${statusDot(it.status)}"></span><span class="item-name">${esc(it.name)}</span>${it.kind === "live"
-    ? (it.archived
-      ? `<span class="item-act" data-act="unarchive" title="Active に戻す"><svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M10 15V6M6 9.5 10 5.5l4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`
-      : `<span class="item-act" data-act="archive" title="アーカイブ"><svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><rect x="3" y="4" width="14" height="4" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M4.5 8v6.5a1.5 1.5 0 0 0 1.5 1.5h8a1.5 1.5 0 0 0 1.5-1.5V8M8.5 11h3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></span>`)
-    : canDelete(it) ? `<span class="item-act danger" data-act="delete" title="削除"><svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M4 6h12M8 6V4.5h4V6M5.5 6l.7 9.6a1.5 1.5 0 0 0 1.5 1.4h4.6a1.5 1.5 0 0 0 1.5-1.4L14.5 6M8.5 9v5M11.5 9v5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>` : ""}
+  // 一覧は題名だけ（マウスを載せても説明は出さない）
+  return `<button class="item ${it.sid === S.sel ? "active" : ""} ${unread ? "unread" : ""} ${extra}" data-sid="${esc(it.sid)}">
+    <span class="dot ${statusDot(it.status)}"></span><span class="item-name">${esc(it.name)}</span>${actsHTML(it)}
   </button>`;
 }
 
-// 閉じた会話だけ消せる（開いているセッション・返答中は、プロセスが同じファイルに書き続ける）
+const ICON = {
+  unarchive: `<svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M10 15V6M6 9.5 10 5.5l4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  archive: `<svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><rect x="3" y="4" width="14" height="4" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M4.5 8v6.5a1.5 1.5 0 0 0 1.5 1.5h8a1.5 1.5 0 0 0 1.5-1.5V8M8.5 11h3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
+  delete: `<svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M4 6h12M8 6V4.5h4V6M5.5 6l.7 9.6a1.5 1.5 0 0 0 1.5 1.4h4.6a1.5 1.5 0 0 0 1.5-1.4L14.5 6M8.5 9v5M11.5 9v5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  hide: `<svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M1.8 10S5 4.8 10 4.8 18.2 10 18.2 10 15 15.2 10 15.2 1.8 10 1.8 10z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="10" cy="10" r="2.3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3.8 3.8l12.4 12.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
+  show: `<svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M1.8 10S5 4.8 10 4.8 18.2 10 18.2 10 15 15.2 10 15.2 1.8 10 1.8 10z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="10" cy="10" r="2.3" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>`,
+};
+// マウスを載せたときのボタン。どの会話でもアーカイブ／Active に戻せる（返答中と、元の会話の下に並ぶ分岐は除く）。削除は閉じた会話だけ
+function canArchive(it) {
+  return !!it && !it.nested && it.status !== "run";
+}
+function actsHTML(it) {
+  const acts = [];
+  if (it.hidden) { if (!it.nested) acts.push(["show", "表示に戻す", ""]); }
+  else {
+    if (canArchive(it)) acts.push(it.archived ? ["unarchive", "Active に戻す", ""] : ["archive", "アーカイブ", ""]);
+    if (canHide(it)) acts.push(["hide", "非表示", ""]);
+  }
+  if (canDelete(it)) acts.push(["delete", "削除", " danger"]);
+  return actsMarkup(acts);
+}
+function actsMarkup(acts) {
+  return acts.length ? `<span class="item-acts">${acts.map(([k, t, c]) => `<span class="item-act${c}" data-act="${k}" data-tip="${t}" aria-label="${t}">${ICON[k]}</span>`).join("")}</span>` : "";
+}
+// 一覧から隠すだけ（ファイルはそのまま）。Archive にあるものだけ。元の会話の下の分岐は元の会話と一緒に動く
+function canHide(it) {
+  return !!it && !it.nested && !!it.archived && it.status !== "run";
+}
+
+// 消せるのは Archive にある閉じた会話だけ（普段はアーカイブ、いらないと決めたものだけ削除、の2段階）。
+// 開いているセッション・返答中は、プロセスが同じファイルに書き続けるので消せない
 function canDelete(it) {
-  return !!it && it.kind === "recent" && it.status !== "run";
+  return !!it && it.kind === "recent" && it.status !== "run" && !!it.archived;
 }
 async function deleteSession(sid) {
   const it = S.items.get(sid);
@@ -406,6 +520,57 @@ async function restoreSession(sid) {
     toast("元に戻した");
   } catch (e) { toast(e.message); }
 }
+// 非表示は画面に覚えた時刻で決める（その後に動きがあれば出てくる）。戻す操作は元の状態に書き戻す
+function setHidden(keys, on, msg) {
+  const t = Date.now() / 1000;
+  const before = keys.map((k) => [k, S.hidden[k]]);
+  const save = () => { LS.set("hidden", S.hidden); renderList(); };
+  for (const k of keys) { if (on) S.hidden[k] = t; else delete S.hidden[k]; }
+  for (const k of Object.keys(S.hidden)) if (t - S.hidden[k] > 30 * 86400) delete S.hidden[k];
+  save();
+  if (!on) { toast(msg || "表示に戻した"); return; }
+  toast(msg || "非表示にした", { label: "元に戻す", act: () => { for (const [k, v] of before) { if (v == null) delete S.hidden[k]; else S.hidden[k] = v; } save(); } });
+}
+function confirmDialog(title, body, ok = "削除") {
+  return new Promise((resolve) => {
+    const d = $("#dlg-confirm");
+    $("#cf-title").textContent = title;
+    $("#cf-body").textContent = body;
+    $("#cf-ok").textContent = ok;
+    const done = (v) => { d.hidden = true; d.removeEventListener("click", onClick); d._cancel = null; resolve(v); };
+    const onClick = (e) => {
+      if (e.target === d || e.target.closest("[data-cancel]")) done(false);
+      else if (e.target.closest("#cf-ok")) done(true);
+    };
+    d.addEventListener("click", onClick);
+    d._cancel = () => done(false);
+    d.hidden = false;
+    d.querySelector("[data-cancel]").focus();  // 既定は「やめる」（うっかり Enter で消さない）
+  });
+}
+// フォルダ見出しの操作（Archive だけ）。非表示は中の全部、削除は閉じた会話だけ（開いているものとジョブは残る）
+async function groupAct(id, a) {
+  const g = S.grpRows.get(id);
+  if (!g) return;
+  if (a === "hide") { setHidden(g.rows.map((e) => e.hkey), true, `「${g.name}」の ${g.rows.length} 件を非表示にした`); return; }
+  if (a === "show") { setHidden(g.rows.map((e) => e.hkey), false, `「${g.name}」の ${g.rows.length} 件を表示に戻した`); return; }
+  const sids = [...new Set(g.rows.flatMap((e) => e.del))];
+  const kept = g.rows.filter((e) => !e.del.length).length;
+  if (!sids.length) { toast("消せる会話がない"); return; }
+  if (!(await confirmDialog(`「${g.name}」の会話を削除`, `${sids.length} 件の会話を削除する。${kept ? `\n開いている会話・ジョブ ${kept} 件は残る。` : ""}`))) return;
+  const done = [];
+  let failed = "";
+  for (const sid of sids) {
+    try { await api("/api/delete", { sid }); done.push(sid); } catch (e) { failed = e.message; }
+  }
+  if (done.includes(S.sel)) clearSel();
+  const msg = `${done.length} 件を削除した${failed ? `（${sids.length - done.length} 件は失敗: ${failed}）` : ""}`;
+  if (!done.length) { toast(msg); return; }
+  toast(msg, { label: "元に戻す", act: async () => {
+    for (const sid of done) { try { await api("/api/restore", { sid }); } catch { /* 戻せないものは飛ばす */ } }
+    toast("元に戻した");
+  } });
+}
 function clearSel() {
   S.sel = "";
   LS.set("sel", "");
@@ -417,18 +582,32 @@ function clearSel() {
   connect();
 }
 
+// 手でアーカイブ／Active に戻した時刻を画面に覚える（未読の印と同じ持ち方）。開いているセッションのアーカイブだけは、
+// プロセスが変わったら元に戻るようにサーバーが覚える
 async function setArchived(sid, on) {
+  const it = S.items.get(sid);
+  if (!it) return;
   try {
-    await api("/api/archive", { sid, archived: on });
+    if (it.kind === "live" && (on || it.manual)) {
+      await api("/api/archive", { sid, archived: on });
+      const a = (S.data.archived = S.data.archived || {});
+      if (on) a[sid] = it.pid; else delete a[sid];
+    }
+    const t = Date.now() / 1000;
+    if (on) { if (it.kind !== "live") S.shelved[sid] = t; delete S.kept[sid]; }
+    else { S.kept[sid] = t; delete S.shelved[sid]; }
+    for (const m of [S.shelved, S.kept]) for (const k of Object.keys(m)) if (t - m[k] > 8 * 86400) delete m[k];
+    LS.set("shelved", S.shelved);
+    LS.set("kept", S.kept);
+    renderList();
     toast(on ? "アーカイブした" : "Active に戻した");
   } catch (e) { toast(e.message); }
 }
 
-function jobHTML(j, child = true) {
+function jobHTML(j, child = true, acts = false) {
   const sid = j.sessionId || "";
-  const tip = [j.name, `${JOB_LABEL[j.state] || j.state}・${ago(j.updated)}`, j.needs || j.detail || ""].filter(Boolean).join("\n");
-  return `<button class="item ${child ? "child" : ""} ${sid && sid === S.sel ? "active" : ""}" data-sid="${esc(sid)}" data-job="${esc(j.id)}" title="${esc(tip)}">
-    <span class="dot ${JOB_DOT[j.state] || "hollow"}"></span><span class="item-name">${esc(j.name)}</span>
+  return `<button class="item ${child ? "child" : ""} ${sid && sid === S.sel ? "active" : ""}" data-sid="${esc(sid)}" data-job="${esc(j.id)}">
+    <span class="dot ${JOB_DOT[j.state] || "hollow"}"></span><span class="item-name">${esc(j.name)}</span>${acts ? actsMarkup([j.hidden ? ["show", "表示に戻す", ""] : ["hide", "非表示", ""]]) : ""}
   </button>`;
 }
 
@@ -439,10 +618,93 @@ function section(key, title, count, body) {
     <div class="sec-body">${body}</div></div>`;
 }
 
+// 会話のフォルダからプロジェクトを決める。~/project/<名前>/ の下は名前ごと（ワークツリーも同じ名前に入る）、
+// ほかのホーム下は一番上のフォルダ、ホームの外はそのフォルダ。フォルダが分からないものは「その他」
+function projectOf(cwd) {
+  const home = S.home;
+  if (!cwd) return { key: "", name: "その他", path: "" };
+  if (home && cwd === home) return { key: "~", name: "~", path: home };
+  if (home && cwd.startsWith(home + "/")) {
+    const seg = cwd.slice(home.length + 1).split("/").filter(Boolean);
+    const parts = seg.slice(0, seg[0] === "project" && seg[1] ? 2 : 1);
+    return { key: parts.join("/"), name: parts[parts.length - 1], path: `${home}/${parts.join("/")}` };
+  }
+  const path = cwd.replace(/\/+$/, "") || "/";
+  return { key: path, name: path.split("/").pop() || "/", path };
+}
+// 一覧を描き直すとボタンが作り直されるので、キーボードで開閉したときのために同じボタンへフォーカスを戻す
+function refocus(attr, val) {
+  for (const b of document.querySelectorAll(`#list [${attr}], #hd-list [${attr}]`)) if (b.getAttribute(attr) === val) { b.focus({ preventScroll: true }); break; }
+}
+function perGroup() {
+  const n = Math.round(Number(S.per));
+  return n >= 3 && n <= 30 ? n : 10;
+}
+// 1つのセクションの中身をプロジェクトの見出しで分ける。entries は { t: 新しさ, p: プロジェクト, n: 数える行数, sids, html() }
+// 見出しの中は新しい順に最初の N 件だけ出す。検索中は全部出し、選んでいる会話は N 件の外でも隠さない
+function groupedHTML(secKey, entries, q, acts = false) {
+  const groups = new Map();
+  for (const e of entries) {
+    if (!groups.has(e.p.key)) groups.set(e.p.key, { p: e.p, t: 0, n: 0, rows: [] });
+    const g = groups.get(e.p.key);
+    g.rows.push(e);
+    g.n += e.n;
+    g.t = Math.max(g.t, e.t);
+  }
+  const lim = perGroup();
+  let html = "";
+  for (const g of [...groups.values()].sort((a, b) => b.t - a.t)) {
+    const id = `${secKey}:${g.p.key}`;
+    const folded = !q && S.grpClosed.has(id);
+    const all = !!q || S.grpOpen.has(id);
+    let body = "";
+    if (!folded) {
+      g.rows.sort((a, b) => b.t - a.t);
+      const shown = all ? g.rows : g.rows.filter((e, i) => i < lim || (S.sel && e.sids.includes(S.sel)));
+      for (const e of shown) body += e.html();
+      const rest = g.rows.length - shown.length;
+      if (rest > 0) body += `<button type="button" class="more" data-more="${esc(id)}">さらに ${rest} 件</button>`;
+      else if (!q && S.grpOpen.has(id) && g.rows.length > lim) body += `<button type="button" class="more" data-more="${esc(id)}">少なく表示</button>`;
+    }
+    S.grpRows.set(id, { name: g.p.name, rows: g.rows });
+    const gacts = acts ? actsMarkup([acts === "hidden" ? ["show", "表示に戻す", ""] : ["hide", "非表示", ""], ...(g.rows.some((e) => e.del.length) ? [["delete", "フォルダの会話を削除", " danger"]] : [])]).replace("item-acts", "grp-acts") : "";
+    html += `<div class="grp ${folded ? "closed" : ""}">
+      <button type="button" class="grp-title ${acts ? "has-acts" : ""}" data-grp="${esc(id)}" data-tip="${esc(short(g.p.path))}" aria-expanded="${folded ? "false" : "true"}"><span class="chev">▾</span><span class="grp-name">${esc(g.p.name)}</span><span class="count">${g.n}</span>${gacts}</button>
+      <div class="grp-body">${body}</div></div>`;
+  }
+  return html;
+}
+
+// 非表示にした会話を、Archive と同じようにプロジェクトのフォルダごとに分けて出す。設定の「非表示を見る」から開く
+function renderHidden() {
+  const n = S.hiddenEntries.length;
+  $("#st-hid").disabled = !n;
+  $("#st-hid-n").textContent = n ? `${n} 件` : "なし";
+  const dlg = $("#dlg-hidden");
+  if (dlg.hidden) return;
+  $("#hd-n").textContent = n || "";
+  const list = $("#hd-list");
+  const top = list.scrollTop;
+  const rows = S.hiddenEntries.slice().sort((a, b) => b.t - a.t);
+  list.innerHTML = groupedHTML("hidden", rows, "", "hidden") || `<div class="list-empty">非表示にした会話はない</div>`;
+  list.scrollTop = top;
+}
+function openHidden() {
+  if (!S.hiddenEntries.length) return;
+  closeSettings();
+  $("#dlg-hidden").hidden = false;
+  renderList();
+  $("#dlg-hidden [data-close]").focus();
+}
+function closeHidden(refocus = true) {
+  $("#dlg-hidden").hidden = true;
+  if (refocus) $("#btn-settings").focus();
+}
+
 function renderList() {
-  const d = S.data;
-  if (!d) return;
-  S.home = d.home || S.home;
+  if (!S.data) return;
+  S.home = S.data.home || S.home;
+  const d = visibleData(S.data);
   S.items = buildItems();
   const q = S.q.trim().toLowerCase();
   const hit = (it) => !q || [it.name, it.agent, it.title, it.cwd, it.last_user, it.last_assistant].some((x) => String(x || "").toLowerCase().includes(q));
@@ -469,6 +731,7 @@ function renderList() {
     branches.get(root).push(it);
     nested.add(it.sid);
   }
+  for (const it of all) it.nested = nested.has(it.sid);
   const branchesOf = (it) => (branches.get(it.sid) || []).slice().sort((a, b) => b.updated - a.updated);
   const withBranches = (it) => {
     let h = itemHTML(it);
@@ -476,41 +739,65 @@ function renderList() {
     for (const c of branchesOf(it)) { order.push(c.sid); h += itemHTML(c, "child"); }
     return h;
   };
-  // Active: 今開いているセッション
-  const liveAll = all.filter((it) => it.kind === "live");
-  const live = liveAll.filter((it) => !it.archived);
-  const byName = new Map(liveAll.map((it) => [it.agent, it]));
+  // Active: 今の作業の中心（作業中・確認待ち・返答中、または最近まで動いていたもの）。分岐が Active なら元の会話も Active
+  const isActive = (it) => !it.manual && (it.active || branchesOf(it).some((c) => c.active));
+  for (const it of all) it.archived = !isActive(it);  // ボタンとメニューは、実際に出る側に合わせる
+  const lastOf = (it) => Math.max(it.updated || 0, ...branchesOf(it).map((c) => c.updated || 0));  // 並びは分岐も含めた最後の動き
+  const topLevel = all.filter((it) => !nested.has(it.sid));
+  const live = topLevel.filter(isActive);
+  const byName = new Map(all.filter((it) => it.agent).map((it) => [it.agent, it]));
   const kids = new Map();
   const orphans = [];
-  for (const j of d.jobs) {
+  const finishedJobs = [];
+  // 開いているセッションと同じ会話のジョブは、開いているセッションの行に任せる（同じ名前が2行並ばないように）
+  const liveSids = new Set(all.filter((it) => it.kind === "live").map((it) => it.sid));
+  for (const j of d.jobs.filter((j) => !liveSids.has(j.sessionId))) {
+    if (!JOB_ACTIVE.has(j.state)) { finishedJobs.push(j); continue; }  // 完了・停止・失敗は Archive
     const parent = byName.get(d.links[j.name]);
-    if (parent) { if (!parent.archived) { if (!kids.has(parent.sid)) kids.set(parent.sid, []); kids.get(parent.sid).push(j); } } else orphans.push(j);
+    if (parent && isActive(parent)) { if (!kids.has(parent.sid)) kids.set(parent.sid, []); kids.get(parent.sid).push(j); }
+    else if (!(parent && parent.manual)) orphans.push(j);  // 親を手でアーカイブしたときは子も隠す
   }
-  // プロジェクトで分けず、更新の新しい順に1列で並べる。バックグラウンドの子は親の下
-  let liveBody = "";
-  for (const it of live.slice().sort((a, b) => b.updated - a.updated)) {
-    const kidsHit = (kids.get(it.sid) || []).some((j) => !q || j.name.toLowerCase().includes(q)) || branchesOf(it).some(hit);
-    if (!hit(it) && !kidsHit) continue;
-    liveBody += withBranches(it);
-    for (const j of kids.get(it.sid) || []) { if (j.sessionId) order.push(j.sessionId); liveBody += jobHTML(j); }
+  // プロジェクトの見出しで分けて、中は更新の新しい順。バックグラウンドの子は親の下、分岐は元の会話の下
+  const jobHit = (j) => !q || j.name.toLowerCase().includes(q);
+  const jobEntry = (j, acts = false) => ({
+    t: j.updated || 0, p: projectOf(j.cwd), n: 1, sids: [j.sessionId], hkey: "job:" + j.id, del: [], obj: j,
+    html: () => { if (j.sessionId) order.push(j.sessionId); return jobHTML(j, false, acts); },
+  });
+  const liveEntries = [];
+  for (const it of live) {
+    const mine = kids.get(it.sid) || [];
+    if (!hit(it) && !mine.some(jobHit) && !branchesOf(it).some(hit)) continue;
+    liveEntries.push({
+      t: lastOf(it), p: projectOf(it.cwd), n: 1 + mine.length,
+      sids: [it.sid, ...branchesOf(it).map((c) => c.sid), ...mine.map((j) => j.sessionId)],
+      html: () => { let h = withBranches(it); for (const j of mine) { if (j.sessionId) order.push(j.sessionId); h += jobHTML(j); } return h; },
+    });
   }
-  for (const j of orphans.filter((j) => !q || j.name.toLowerCase().includes(q))) {
-    if (j.sessionId) order.push(j.sessionId);
-    liveBody += jobHTML(j, false);
-  }
-  html += section("live", "Active", live.length, liveBody || `<div class="list-empty">${q ? "見つからない" : "開いているセッションはない"}</div>`);
-  // Archive: 閉じたセッション（7日以内）。ADE で始めた会話もここ
-  const recent = all.filter((it) => (it.kind === "recent" || it.archived) && !nested.has(it.sid) && (hit(it) || branchesOf(it).some(hit)))
-    .sort((a, b) => b.updated - a.updated);
-  let recentBody = "";
-  for (const it of recent) recentBody += withBranches(it);
-  html += section("recent", "Archive", recent.length, recentBody || `<div class="list-empty">${q ? "見つからない" : "なし"}</div>`);
+  for (const j of orphans.filter(jobHit)) liveEntries.push(jobEntry(j));
+  const liveRows = live.length + orphans.length + [...kids.values()].reduce((n, a) => n + a.length, 0);
+  S.grpRows = new Map();
+  html += section("live", "Active", liveRows, groupedHTML("live", liveEntries, q) || `<div class="list-empty">${q ? "見つからない" : "今の作業はない"}</div>`);
+  // Archive: しばらく動いていない会話（7日以内）、完了・停止・失敗したジョブ、手でアーカイブしたもの。非表示にしたものは一覧に出さず、設定の「非表示を見る」から開く
+  const archEntries = [
+    ...topLevel.filter((it) => !isActive(it)).map((it) => ({
+      t: lastOf(it), p: projectOf(it.cwd), n: 1, sids: [it.sid, ...branchesOf(it).map((c) => c.sid)], hkey: it.sid, obj: it,
+      match: hit(it) || branchesOf(it).some(hit),
+      del: [it, ...branchesOf(it)].filter(canDelete).map((x) => x.sid),
+      html: () => withBranches(it),
+    })),
+    ...finishedJobs.map((j) => ({ ...jobEntry(j, true), match: jobHit(j) })),
+  ];
+  for (const e of archEntries) { e.hidden = !!S.hidden[e.hkey] && e.t <= S.hidden[e.hkey]; e.obj.hidden = e.hidden; }
+  const shownEntries = archEntries.filter((e) => !e.hidden && e.match);
+  S.hiddenEntries = archEntries.filter((e) => e.hidden);  // 検索の絞り込みには関係なく全部（ダイアログ側で並べる）
+  html += section("recent", "Archive", shownEntries.length, groupedHTML("recent", shownEntries, q, true) || `<div class="list-empty">${q ? "見つからない" : "なし"}</div>`);
 
   const list = $("#list");
   const top = list.scrollTop;
   list.innerHTML = html;
   list.scrollTop = top;
-  S.order = order;
+  S.order = order.slice();  // このあと非表示のダイアログを描くときに order へ足されても、Alt+↑↓ の並びには入れない
+  renderHidden();
 
   // タブの題名と空の画面の数
   const busy = d.live.filter((s) => s.status === "busy").length;
@@ -572,7 +859,7 @@ function stepTool(e, r, live) {
   const peek = r ? peekOf(e, r) : "";
   return `<div class="step tool ${open ? "open" : ""}" data-id="${esc(e.id)}">
     <span class="tl ${st}"></span>
-    <button class="tool-row" type="button" data-tool="${esc(e.id)}" title="${esc(peek.slice(0, 240))}"><span class="tool-name">${esc(e.name)}</span>${e.to ? `<span class="tool-to" title="送り先の名前: ${esc(e.to)}">→ ${esc(displayOf(e.to))}</span>` : ""}<span class="tool-sum">${esc(e.sum)}</span>${r && r.err ? `<span class="tool-err">失敗</span>` : ""}<span class="chev">▶</span></button>
+    <button class="tool-row" type="button" data-tool="${esc(e.id)}" data-tip="${esc(peek.slice(0, 240))}"><span class="tool-name">${esc(e.name)}</span>${e.to ? `<span class="tool-to" data-tip="送り先の名前: ${esc(e.to)}">→ ${esc(displayOf(e.to))}</span>` : ""}<span class="tool-sum">${esc(e.sum)}</span>${r && r.err ? `<span class="tool-err">失敗</span>` : ""}<span class="chev">▶</span></button>
     <div class="tool-detail"><div class="io"><span class="io-l">IN</span><pre>${esc(e.detail || e.sum)}</pre>${r ? `<span class="io-l">OUT</span><pre class="${r.err ? "err" : ""}">${esc(r.text || "（出力なし）")}${r.more ? "\n…" : ""}</pre>` : ""}</div></div>
   </div>`;
 }
@@ -632,7 +919,7 @@ function renderLog(forceBottom) {
     flush();
     if (inTurn) { html += "</div>"; inTurn = false; }
     if (e.k === "user") {
-      const from = e.from ? `<span class="from" title="送り先の名前: ${esc(e.from)}">${esc(displayOf(e.from))} から届いた依頼</span>` : "";
+      const from = e.from ? `<span class="from" data-tip="送り先の名前: ${esc(e.from)}">${esc(displayOf(e.from))} から届いた依頼</span>` : "";
       const note = e.mid ? "作業の途中で送った · " : "";
       const pinText = (e.from ? `${displayOf(e.from)} から: ` : "") + (e.text || (e.images ? `画像 ${e.images} 枚` : ""));
       html += `<div class="msg user ${e.from ? "xmsg" : ""}" data-pin="${esc(pinText.slice(0, 400))}"><div class="ubox">${from}${esc(e.text)}${e.images ? thumbs(e.id, e.images) : ""}</div><div class="when">${esc(note + hm(e.ts))}</div></div>`;
@@ -700,9 +987,7 @@ function renderLive() {
     if (r.state === "error") html += `<div class="run-err">${esc(r.error || "失敗した")}</div>`;
     else if (r.state === "stopped") html += `<div class="run-end">止めた</div>`;
     else if (r.result) {
-      const parts = [`${secs((r.result.ms || 0) / 1000)}`];
-      if (r.result.cost != null) parts.push(`$${Number(r.result.cost).toFixed(3)}`);
-      html += `<div class="run-end">完了 · ${parts.join(" · ")}</div>`;
+      html += `<div class="run-end">完了 · ${secs((r.result.ms || 0) / 1000)}</div>`;
     }
   }
   $("#live").innerHTML = html;
@@ -741,7 +1026,7 @@ function renderAttach() {
   const box = $("#attach");
   const list = attached();
   box.hidden = !list.length;
-  box.innerHTML = list.map((a, i) => `<div class="att"><img alt="画像 ${i + 1}" src="${esc(a.url)}"><button type="button" data-rm="${i}" aria-label="外す" title="外す">×</button></div>`).join("");
+  box.innerHTML = list.map((a, i) => `<div class="att"><img alt="画像 ${i + 1}" src="${esc(a.url)}"><button type="button" data-rm="${i}" aria-label="外す" data-tip="外す">×</button></div>`).join("");
   updateComposer();
 }
 
@@ -842,25 +1127,35 @@ function setupImages() {
 
 // ---------------------------------------------------------------- 指示のキュー
 
+// 積んだ画像はサーバーのメモリにあるので、サムネイルで出して押すと拡大する（取れなければ「画像 N」の文字に戻す）
+function queueImgsHTML(it) {
+  if (S.qImgBad.has(it.id)) return `<span class="q-i">画像 ${it.images}</span>`;
+  let h = "";
+  for (let i = 0; i < it.images; i++) h += `<img class="q-img" alt="画像 ${i + 1}" src="/api/queue-image?sid=${encodeURIComponent(S.sel)}&id=${encodeURIComponent(it.id)}&n=${i}">`;
+  return `<span class="q-imgs" data-id="${esc(it.id)}">${h}</span>`;
+}
+
 function renderQueue() {
   const box = $("#queue");
   const run = S.run;
   const q = (run && run.queue) || [];
   box.hidden = !q.length;
-  if (!q.length) { box.innerHTML = ""; return; }
+  if (!q.length) { box.innerHTML = ""; box._sig = ""; return; }
   const running = run.state === "running";
   const note = !running ? (run.queue_note || "") : "";
-  let h = `<div class="q-head"><span class="q-title">キュー ${q.length}件</span>`;
-  h += note ? `<span class="q-note" title="${esc(note)}">${esc(note)}</span>` : `<span class="grow"></span>`;
-  if (!running) h += `<button type="button" class="q-btn primary" data-q="resume">続きを送る</button>`;
-  h += `<button type="button" class="q-btn" data-q="clear">すべて消す</button></div>`;
+  let h = "";
+  // 見出しは出さない。止まっているときだけ、理由と「続きを送る」を1行で出す（外すと復旧できなくなる）
+  if (!running) h += `<div class="q-head">${note ? `<span class="q-note" data-tip="${esc(note)}">${esc(note)}</span>` : `<span class="grow"></span>`}<button type="button" class="q-btn primary" data-q="resume">続きを送る</button></div>`;
   q.forEach((it, i) => {
     const first = (it.text.split("\n").find((l) => l.trim()) || "").trim();
     const label = first || (it.images ? "（画像だけ）" : "");
-    h += `<div class="q-item"><span class="q-n">${i + 1}</span><span class="q-t" title="${esc(it.text)}">${esc(label)}</span>`
-      + (it.images && first ? `<span class="q-i">画像 ${it.images}</span>` : "")
-      + `<button type="button" class="q-x" data-q="remove" data-id="${esc(it.id)}" aria-label="消す" title="消す">×</button></div>`;
+    h += `<div class="q-item"><span class="q-n">${i + 1}</span><span class="q-t" data-tip="${esc(it.text)}">${esc(label)}</span>`
+      + (it.images ? queueImgsHTML(it) : "")
+      + `<button type="button" class="q-x" data-q="remove" data-id="${esc(it.id)}" aria-label="消す" data-tip="消す">×</button></div>`;
   });
+  // 返答のたびに呼ばれるので、中身が同じなら作り直さない（画像のちらつきと再取得を避ける）
+  if (box._sig === h) return;
+  box._sig = h;
   box.innerHTML = h;
 }
 
@@ -894,7 +1189,7 @@ function updateComposer() {
   $(".box").classList.toggle("disabled", c.off);
   $("#input").disabled = c.off;
   $("#btn-send").hidden = false;
-  $("#btn-send").title = c.running ? "キューに追加（Enter）" : "送信（Enter）";
+  $("#btn-send").dataset.tip = c.running ? "キューに追加（Enter）" : "送信（Enter）";
   $("#btn-send").setAttribute("aria-label", c.running ? "キューに追加" : "送信");
   $("#btn-stop").hidden = !c.running;
   renderQueue();
@@ -1097,9 +1392,11 @@ function menuItems(sid) {
   if (agent) list.push({ label: "送り先の名前をコピー", val: agent, act: () => copy(agent, "送り先の名前") });
   list.push({ label: "続けるコマンドをコピー", val: "claude --resume", act: () => copy(`${cwd ? `cd ${JSON.stringify(cwd)} && ` : ""}claude --resume ${sid}`, "続けるコマンド") });
   if (cwd) list.push({ label: "フォルダのパスをコピー", val: short(cwd), act: () => copy(cwd, "フォルダのパス") });
-  if (it.kind === "live") {
+  if (canArchive(it) && S.items.has(sid)) {
     list.push("-");
     list.push(it.archived ? { label: "Active に戻す", act: () => setArchived(sid, false) } : { label: "アーカイブ", act: () => setArchived(sid, true) });
+    if (it.hidden) list.push({ label: "表示に戻す", act: () => setHidden([sid], false) });
+    else if (canHide(it)) list.push({ label: "非表示", act: () => setHidden([sid], true) });
   }
   if (canDelete(it)) {
     list.push("-");
@@ -1110,22 +1407,70 @@ function menuItems(sid) {
 function openMenu(sid, x, y, alignRight) {
   if (sid) showMenu(menuItems(sid), x, y, { alignRight });
 }
-function showMenu(items, x, y, { alignRight = false, above = false, kind = "session" } = {}) {
+const CHECK = `<svg class="chk" viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M4.5 10.5 8.5 14.5 15.5 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const CHEVRON = `<svg class="chev" viewBox="0 0 10 10" width="9" height="9" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+function showMenu(items, x, y, { alignRight = false, above = false, kind = "session", minWidth = 0 } = {}) {
   const m = $("#menu");
   MENU = items;
   m.dataset.kind = kind;
+  m.dataset.anchor = "";
+  m.style.minWidth = minWidth ? `${minWidth}px` : "";
+  document.querySelectorAll(".dd[aria-expanded]").forEach((b) => b.removeAttribute("aria-expanded"));
   m.innerHTML = MENU.map((it, i) => (it === "-" ? "<hr>"
-    : `<button type="button" role="menuitem" data-i="${i}"${it.danger ? ' class="danger"' : ""}><span>${esc(it.label)}</span>${it.val ? `<span class="val">${esc(it.val)}</span>` : ""}</button>`)).join("");
+    : `<button type="button" role="menuitem" data-i="${i}"${it.danger ? ' class="danger"' : ""}${it.check ? " data-check" : ""}><span>${esc(it.label)}</span>${it.val ? `<span class="val">${esc(it.val)}</span>` : ""}${it.check ? CHECK : ""}</button>`)).join("");
   m.hidden = false;
   const r = m.getBoundingClientRect();
   const left = alignRight ? x - r.width : x;
   const top = above ? y - r.height : y;
   m.style.left = Math.max(8, Math.min(left, innerWidth - r.width - 8)) + "px";
   m.style.top = Math.max(8, Math.min(top, innerHeight - r.height - 8)) + "px";
-  const first = m.querySelector("button");
+  const first = m.querySelector("button[data-check]") || m.querySelector("button");
   if (first) first.focus();
 }
-function closeMenu() { $("#menu").hidden = true; }
+
+// OS 標準の <select> は出さず、自前のメニューで選ばせる。<select> は値の入れ物として隠して残す
+// （既存の value の読み書きと change の購読はそのまま動く。value を代入したら表示も追従する）
+function enhanceSelect(sel) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "dd";
+  if (sel.dataset.tip) btn.dataset.tip = sel.dataset.tip;
+  btn.setAttribute("aria-haspopup", "menu");
+  sel.hidden = true;
+  sel.after(btn);
+  const sync = () => {
+    const o = sel.options[sel.selectedIndex];
+    btn.innerHTML = `<span class="dd-label">${esc(o ? o.textContent : "")}</span>${CHEVRON}`;
+  };
+  const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+  Object.defineProperty(sel, "value", { configurable: true, get() { return desc.get.call(this); }, set(v) { desc.set.call(this, v); sync(); } });
+  sel.addEventListener("change", sync);
+  new MutationObserver(sync).observe(sel, { childList: true, characterData: true, subtree: true });
+  sync();
+  const open = () => {
+    const m = $("#menu");
+    if (!m.hidden && m.dataset.anchor === sel.id) { closeMenu(); return; }
+    const r = btn.getBoundingClientRect();
+    const items = [...sel.options].map((o) => ({
+      label: o.textContent, check: o.value === sel.value,
+      act: () => { sel.value = o.value; sel.dispatchEvent(new Event("change", { bubbles: true })); btn.focus(); },
+    }));
+    const need = items.length * 32 + 20;
+    const above = innerHeight - r.bottom < need + 12 && r.top > need;
+    showMenu(items, r.left, above ? r.top - 6 : r.bottom + 6, { above, kind: "select", minWidth: r.width });
+    m.dataset.anchor = sel.id;
+    btn.setAttribute("aria-expanded", "true");
+  };
+  btn.addEventListener("click", open);
+  btn.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); open(); }
+  });
+}
+function closeMenu() {
+  $("#menu").hidden = true;
+  document.querySelectorAll(".dd[aria-expanded]").forEach((b) => b.removeAttribute("aria-expanded"));
+}
 
 // ---------------------------------------------------------------- 新しい会話
 
@@ -1137,7 +1482,8 @@ async function openNew() {
   $("#n-folder").value = short((it && it.cwd) || S.meta.cwd || "") || "~";
   $("#n-name").value = "";
   $("#n-text").value = "";
-  $("#n-model").value = $("#model").value;
+  $("#n-model").value = S.defModel || "";
+  $("#n-effort").value = S.defEffort || "";
   renderFolders();
   $("#n-text").focus();
   try {
@@ -1162,7 +1508,7 @@ async function goNew() {
   if (cwd.startsWith("~")) cwd = S.home + cwd.slice(1);
   $("#n-go").disabled = true;
   try {
-    const r = await api("/api/new", { cwd, text, name: $("#n-name").value.trim(), model: $("#n-model").value });
+    const r = await api("/api/new", { cwd, text, name: $("#n-name").value.trim(), model: $("#n-model").value, effort: $("#n-effort").value });
     closeNew();
     S.optimistic = { text, at: Date.now() };
     await select(r.sid, true);
@@ -1178,19 +1524,50 @@ async function goNew() {
 // ---------------------------------------------------------------- 明るさ
 
 const THEMES = ["auto", "light", "dark"];
-const THEME_LABEL = { auto: "表示: Windows に合わせる", light: "表示: ライト", dark: "表示: ダーク" };
 function applyTheme(t) {
   if (t === "auto") delete document.documentElement.dataset.theme;
   else document.documentElement.dataset.theme = t;
 }
-function settingsItems(theme, setTheme) {
-  return THEMES.map((t) => ({ label: THEME_LABEL[t], val: t === theme ? "✓" : "", act: () => setTheme(t) }));
-}
+let openSettings = () => {};
+let closeSettings = () => {};
+const EFFORT_CHOICES = ["", "low", "medium", "high", "xhigh", "max"];
+const MODEL_CHOICES = [["", "Claude の設定に従う"], ["opus", "Opus"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
+
 
 // ---------------------------------------------------------------- つなぎこみ
 
 function wire() {
-  $("#list").addEventListener("click", (e) => {
+  wireTips();
+  const listClick = (e) => {
+    const act = e.target.closest(".item-act");
+    if (act) {
+      const gh = act.closest("[data-grp]");
+      if (gh) { groupAct(gh.dataset.grp, act.dataset.act); return; }
+      const row = act.closest(".item");
+      const a = act.dataset.act;
+      const key = row.dataset.job ? "job:" + row.dataset.job : row.dataset.sid;
+      if (a === "delete") deleteSession(row.dataset.sid);
+      else if (a === "hide" || a === "show") setHidden([key], a === "hide");
+      else setArchived(row.dataset.sid, a === "archive");
+      return;
+    }
+    const gt = e.target.closest("[data-grp]");
+    if (gt) {
+      const k = gt.dataset.grp;
+      if (S.grpClosed.has(k)) S.grpClosed.delete(k); else S.grpClosed.add(k);
+      LS.set("grpClosed", [...S.grpClosed]);
+      renderList();
+      refocus("data-grp", k);
+      return;
+    }
+    const more = e.target.closest("[data-more]");
+    if (more) {
+      const k = more.dataset.more;
+      if (S.grpOpen.has(k)) S.grpOpen.delete(k); else S.grpOpen.add(k);
+      renderList();
+      refocus("data-more", k);
+      return;
+    }
     const tg = e.target.closest("[data-toggle]");
     if (tg) {
       const k = tg.dataset.toggle;
@@ -1199,17 +1576,14 @@ function wire() {
       tg.parentElement.classList.toggle("closed");
       return;
     }
-    const act = e.target.closest(".item-act");
-    if (act) {
-      const sid = act.closest(".item").dataset.sid;
-      if (act.dataset.act === "delete") deleteSession(sid); else setArchived(sid, act.dataset.act === "archive");
-      return;
-    }
     const it = e.target.closest(".item");
     if (!it) return;
     if (!it.dataset.sid) { toast("このセッションの会話ファイルは分からない"); return; }
     select(it.dataset.sid);
-  });
+    if (e.currentTarget.id === "hd-list") closeHidden(false);  // 非表示のダイアログからは、開いたらダイアログを閉じて会話を見せる
+  };
+  $("#list").addEventListener("click", listClick);
+  $("#hd-list").addEventListener("click", listClick);
   $("#log").addEventListener("click", (e) => {
     const cp = e.target.closest(".copy");
     if (cp) { copy(cp.parentElement.querySelector("code").textContent, "コード"); return; }
@@ -1244,15 +1618,34 @@ function wire() {
   });
   setupImages();
   $("#queue").addEventListener("click", (e) => {
+    const im = e.target.closest("img.q-img");
+    if (im) { openLightbox(im.src); return; }
     const b = e.target.closest("[data-q]");
     if (b) queueAct(b.dataset.q, b.dataset.id || "");
   });
+  $("#queue").addEventListener("error", (e) => {
+    const im = e.target;
+    if (!(im.matches && im.matches("img.q-img"))) return;
+    const g = im.closest(".q-imgs");
+    if (!g) return;
+    S.qImgBad.add(g.dataset.id);
+    renderQueue();
+  }, true);
   $("#btn-send").addEventListener("click", send);
   $("#btn-stop").addEventListener("click", stop);
-  $("#model").value = LS.get("model", "");
-  $("#effort").value = LS.get("effort", "");
-  $("#model").addEventListener("change", () => LS.set("model", $("#model").value));
-  $("#effort").addEventListener("change", () => LS.set("effort", $("#effort").value));
+  ["#model", "#effort", "#n-model", "#n-effort"].forEach((id) => enhanceSelect($(id)));
+  // デフォルトモデルは設定で決める。入力欄で変えた分はその場だけ（前の版で残していた値は、未設定のときの初期値に引き継ぐ）
+  const known = (v) => MODEL_CHOICES.some(([k]) => k === v);
+  let defModel = LS.get("defaultModel", LS.get("model", ""));
+  if (!known(defModel)) defModel = "";
+  S.defModel = defModel;
+  const setModel = (v) => { defModel = S.defModel = v; LS.set("defaultModel", v); $("#model").value = v; $("#n-model").value = v; };
+  $("#model").value = defModel;
+  let defEffort = LS.get("defaultEffort", LS.get("effort", ""));
+  if (!EFFORT_CHOICES.includes(defEffort)) defEffort = "";
+  S.defEffort = defEffort;
+  const setEffort = (v) => { defEffort = S.defEffort = v; LS.set("defaultEffort", v); $("#effort").value = v; $("#n-effort").value = v; };
+  $("#effort").value = defEffort;
 
   $("#h-title").addEventListener("click", startRename);
   $("#h-title-edit").addEventListener("keydown", (e) => {
@@ -1292,7 +1685,7 @@ function wire() {
     if (e.key === "ArrowDown") { e.preventDefault(); bs[(i + 1) % bs.length].focus(); }
     if (e.key === "ArrowUp") { e.preventDefault(); bs[(i - 1 + bs.length) % bs.length].focus(); }
   });
-  document.addEventListener("mousedown", (e) => { if (!e.target.closest("#menu") && !e.target.closest("#btn-more, #btn-settings")) closeMenu(); });
+  document.addEventListener("mousedown", (e) => { if (!e.target.closest("#menu") && !e.target.closest("#btn-more, #btn-settings, .dd")) closeMenu(); });
   window.addEventListener("blur", closeMenu);
   window.addEventListener("resize", closeMenu);
   $("#list").addEventListener("scroll", closeMenu);
@@ -1338,15 +1731,66 @@ function wire() {
   let theme = LS.get("theme", "auto");
   applyTheme(theme);
   const setTheme = (t) => { theme = t; LS.set("theme", t); applyTheme(t); };
-  $("#btn-settings").addEventListener("click", (e) => {
-    e.stopPropagation();
-    if (!$("#menu").hidden && $("#menu").dataset.kind === "settings") { closeMenu(); return; }
-    const r = $("#btn-settings").getBoundingClientRect();
-    showMenu(settingsItems(theme, setTheme), r.left, r.top - 6, { above: true, kind: "settings" });
+  const dlgSet = $("#dlg-settings");
+  const renderSettings = () => {
+    $("#st-model-def").textContent = S.claudeModel ? `Claude の設定（${S.claudeModel}）` : "Claude の設定";
+    $("#st-effort-def").textContent = S.claudeEffort ? `Claude の設定（${S.claudeEffort}）` : "Claude の設定";
+    for (const g of dlgSet.querySelectorAll("[data-seg]")) {
+      const cur = { theme, model: defModel, effort: defEffort }[g.dataset.seg];
+      for (const b of g.querySelectorAll("button")) {
+        const on = b.dataset.v === cur;
+        b.classList.toggle("on", on);
+        b.setAttribute("aria-checked", on ? "true" : "false");
+        b.tabIndex = on ? 0 : -1;
+      }
+    }
+  };
+  const perInput = $("#st-per");
+  const showPer = () => {
+    perInput.value = perGroup();
+    perInput.style.setProperty("--p", `${((perGroup() - perInput.min) / (perInput.max - perInput.min)) * 100}%`);
+    $("#st-per-v").textContent = `${perGroup()} 件`;
+  };
+  perInput.addEventListener("input", () => {
+    S.per = Number(perInput.value);
+    LS.set("perGroup", S.per);
+    showPer();
+    renderList();
+  });
+  openSettings = () => { closeMenu(); renderSettings(); showPer(); dlgSet.hidden = false; dlgSet.querySelector("button.on").focus(); };
+  closeSettings = () => { dlgSet.hidden = true; $("#btn-settings").focus(); };
+  dlgSet.addEventListener("click", (e) => {
+    if (e.target === dlgSet || e.target.closest("[data-close]")) { closeSettings(); return; }
+    const b = e.target.closest(".seg button");
+    if (!b) return;
+    const kind = b.parentElement.dataset.seg;
+    if (kind === "theme") setTheme(b.dataset.v);
+    else if (kind === "model") setModel(b.dataset.v);
+    else setEffort(b.dataset.v);
+    renderSettings();
+  });
+  // 矢印キーで隣の選択肢へ
+  dlgSet.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    const b = e.target.closest(".seg button");
+    if (!b) return;
+    const all = [...b.parentElement.querySelectorAll("button")];
+    const next = all[(all.indexOf(b) + (e.key === "ArrowRight" ? 1 : all.length - 1)) % all.length];
+    e.preventDefault();
+    next.click();
+    next.focus();
+  });
+  $("#btn-settings").addEventListener("click", (e) => { e.stopPropagation(); if (dlgSet.hidden) openSettings(); else closeSettings(); });
+  $("#st-hid").addEventListener("click", openHidden);
+  $("#dlg-hidden").addEventListener("click", (e) => {
+    if (e.target === $("#dlg-hidden") || e.target.closest("[data-close]")) closeHidden();
   });
 
   document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("#dlg-confirm").hidden) { $("#dlg-confirm")._cancel(); return; }
     if (e.key === "Escape" && !$("#lightbox").hidden) { closeLightbox(); return; }
+    if (e.key === "Escape" && !$("#dlg-hidden").hidden) { closeHidden(); return; }
+    if (e.key === "Escape" && !$("#dlg-settings").hidden) { closeSettings(); return; }
     if (e.key === "Escape" && !$("#menu").hidden) { closeMenu(); return; }
     if (e.key === "Escape" && !$("#dlg-new").hidden) { closeNew(); return; }
     if (e.key === "Escape" && !$("#dlg-login").hidden) { closeLogin(); return; }

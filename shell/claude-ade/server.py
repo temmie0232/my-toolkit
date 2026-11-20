@@ -252,7 +252,7 @@ def parse_obj(o: dict, meta: dict) -> list[dict]:
                 return [{"k": "user", "text": m.group(2).strip(), "images": 0, "ts": ts, "id": uid, "from": m.group(1)}]
             return []
         if o.get("isCompactSummary"):
-            return [{"k": "divider", "text": "ここより前の会話は要約された", "ts": ts, "id": uid}]
+            return []  # 要約の本文は出さない。区切りは直前の compact_boundary（会話を圧縮した）の1本だけ
         c = (o.get("message") or {}).get("content")
         blocks = [{"type": "text", "text": c}] if isinstance(c, str) else (c if isinstance(c, list) else [])
         out, texts, imgs = [], [], 0
@@ -507,6 +507,17 @@ queue_notes: dict[str, str] = {}      # 自動で送れなかった理由
 def queue_view(sid: str) -> list[dict]:
     with queue_lock:
         return [{"id": it["id"], "text": it["text"][:300], "images": len(it["images"])} for it in queues.get(sid, [])]
+
+
+def queue_image(sid: str, iid: str, n: int) -> tuple[str, bytes] | None:
+    """待ちに積んだ指示の n 枚目の画像を (media_type, 中身) で返す"""
+    with queue_lock:
+        r = run_for(sid)
+        for it in queues.get(r.sid if r else sid, []):
+            if it["id"] == iid and 0 <= n < len(it["images"]):
+                im = it["images"][n]
+                return im["media_type"], base64.b64decode(im["data"])
+    return None
 
 
 def queue_changed(sid: str) -> None:
@@ -877,6 +888,26 @@ def account_email() -> str:
         return ""
 
 
+def claude_default_model() -> str:
+    """claude 側の設定（settings.json の model）。ADE で「Claude の設定に従う」を選んだときに効く"""
+    try:
+        d = json.loads((HOME / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        m = d.get("model")
+        return m if isinstance(m, str) and len(m) <= 60 else ""
+    except (OSError, ValueError):
+        return ""
+
+
+def claude_default_effort() -> str:
+    """claude 側の設定（settings.json の effortLevel）"""
+    try:
+        d = json.loads((HOME / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        e = d.get("effortLevel")
+        return e if isinstance(e, str) and e in EFFORTS else ""
+    except (OSError, ValueError):
+        return ""
+
+
 def api_usage(force: bool = False) -> dict:
     """claude.ai の使用量。トークンは読むだけで、画面にもログにも出さない"""
     global _usage_cache
@@ -884,7 +915,8 @@ def api_usage(force: bool = False) -> dict:
         at, cached = _usage_cache
         if cached is not None and not force and time.time() - at < USAGE_TTL:
             return cached
-    out: dict = {"email": account_email(), "five_hour": None, "seven_day": None}
+    out: dict = {"email": account_email(), "claude_model": claude_default_model(),
+                 "claude_effort": claude_default_effort(), "five_hour": None, "seven_day": None}
     try:
         cred = json.loads((HOME / ".claude" / ".credentials.json").read_text(encoding="utf-8"))
         tok = (cred.get("claudeAiOauth") or {}).get("accessToken")
@@ -1240,6 +1272,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._transcript(q.get("sid", [""])[0])
         if u.path == "/api/image":
             return self._image(q.get("sid", [""])[0], q.get("id", [""])[0], q.get("n", ["0"])[0])
+        if u.path == "/api/queue-image":
+            return self._queue_image(q.get("sid", [""])[0], q.get("id", [""])[0], q.get("n", ["0"])[0])
         if u.path == "/api/stream":
             return self._stream(q.get("sid", [""])[0], int(q.get("offset", ["0"])[0] or 0))
         return self._json(404, {"error": "無い"})
@@ -1260,6 +1294,15 @@ class Handler(BaseHTTPRequestHandler):
         if not p:
             return self._json(404, {"error": "会話ファイルが見つからない"})
         im = find_image(p, uid, int(n))
+        if not im:
+            return self._json(404, {"error": "画像が無い"})
+        self._send(200, im[1], im[0], {"Cache-Control": "private, max-age=3600"})
+
+    def _queue_image(self, sid: str, iid: str, n: str) -> None:
+        """待ちに積んだ指示の n 枚目の画像を返す（待ちの id は積むたびに新しいので、ブラウザに覚えさせてよい）"""
+        if not UUID_RE.match(sid) or not re.fullmatch(r"[0-9a-f]{12}", iid) or not n.isdigit():
+            return self._json(400, {"error": "指定がおかしい"})
+        im = queue_image(sid, iid, int(n))
         if not im:
             return self._json(404, {"error": "画像が無い"})
         self._send(200, im[1], im[0], {"Cache-Control": "private, max-age=3600"})
