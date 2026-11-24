@@ -18,7 +18,7 @@ const S = {
   run: null,           // 選んでいるセッションの返答の様子
   pending: null,       // 返答が会話ファイルに載るまで残す途中の文
   attachBy: {},        // sid -> 入力欄に貼った画像 [{media_type, data, url}]
-  optimistic: null,    // 送った直後の自分の発言（会話ファイルに載るまで仮に出す）
+  optimistic: [],      // 送った直後の自分の発言（会話ファイルに載るまで仮に出す。返答中に続けて送ると複数になる）
   es: null, esFails: 0,
   seen: LS.get("seen", {}),
   shelved: LS.get("shelved", {}),  // sid -> 手でアーカイブした時刻。その後に動きがなければ Archive のまま
@@ -30,6 +30,10 @@ const S = {
   hiddenEntries: [],                             // 非表示にしてある行（設定の「非表示を見る」で出す。一覧の描き直しのたびに作る）
   grpRows: new Map(),                            // "セクション:プロジェクト" -> { name, rows }（フォルダごとの操作用）
   grpClosed: new Set(LS.get("grpClosed", [])),
+  grpOrder: LS.get("grpOrder", []),
+  splitOpts: LS.get("splitOpts", {}),           // 分担先のモデル・effort。{ subagent: { model, effort }, session: { model, effort } }（空は「スキルに任せる」）
+  inboxAt: new Map(),                           // 玉に入った時刻（並びを変えないため）。sid -> 秒
+  peek: "",                                     // 玉に載せていて、左の一覧で光らせているセッション             // プロジェクトの並び（固定）。キーの配列
   treeOpen: new Set(LS.get("treeOpen", [])),   // 手で開いた親子の木（会話の ID）
   treeShut: new Set(LS.get("treeShut", [])),   // 手で畳んだ親子の木。どちらでもなければ、子が動いているときだけ開く  // 折りたたんだプロジェクト（"セクション:プロジェクト"）
   grpOpen: new Set(),                           // 「さらに N 件」で全部出しているプロジェクト（保存しない）
@@ -83,71 +87,14 @@ function toast(msg, action) {
   toastTimer = setTimeout(() => t.classList.remove("show"), action ? 6000 : 2600);
 }
 
-// ---------------------------------------------------------------- ツールチップ
-// OS 標準の title の代わり。data-tip を持つ要素にマウスを載せる（またはキーボードで寄る）と、1つの #tip を位置合わせして出す。
-// 最初は少し待ってから出し、隣の要素へ移るときはすぐ切り替える。クリック・スクロール・キー入力・一覧の描き直しで消える
-const TIP = { target: null, pending: null, timer: 0, watch: 0, lastHide: 0 };
-function hideTip() {
-  clearTimeout(TIP.timer);
-  clearInterval(TIP.watch);
-  const el = $("#tip");
-  if (TIP.target) TIP.lastHide = Date.now();
-  el.classList.remove("show");
-  el.hidden = true;
-  TIP.target = TIP.pending = null;
-}
-function showTip(t) {
-  const text = t.dataset.tip;
-  if (!text || !t.isConnected) { TIP.pending = null; return; }
-  const el = $("#tip");
-  el.textContent = text;
-  el.hidden = false;
-  el.style.left = "0px";   // 前の位置が右端寄りだと幅が狭く測れて、文が折り返されるので、測る前に左端へ戻す
-  const r = t.getBoundingClientRect();
-  const w = el.offsetWidth, h = el.offsetHeight;
-  const x = Math.min(Math.max(8, r.left + r.width / 2 - w / 2), innerWidth - w - 8);
-  let y = r.bottom + 8;
-  if (y + h > innerHeight - 8) y = r.top - h - 8;
-  el.style.left = `${Math.round(x)}px`;
-  el.style.top = `${Math.round(Math.max(8, y))}px`;
-  requestAnimationFrame(() => el.classList.add("show"));
-  TIP.target = t;
-  TIP.pending = null;
-  clearInterval(TIP.watch);
-  TIP.watch = setInterval(() => { if (!TIP.target || !TIP.target.isConnected) hideTip(); }, 400);  // 一覧が描き直されて要素が消えたら一緒に消す
-}
-function wireTips() {
-  const tipOf = (n) => (n && n.closest ? n.closest("[data-tip]") : null);
-  document.addEventListener("mouseover", (e) => {
-    // title が残っていても OS 標準の表示は出さない（付け替える）
-    const nt = e.target.closest ? e.target.closest("[title]") : null;
-    if (nt && nt.title) { nt.dataset.tip = nt.title; nt.removeAttribute("title"); }
-    const t = tipOf(e.target);
-    if (t && (t === TIP.target || t === TIP.pending)) return;
-    const quick = !!TIP.target || Date.now() - TIP.lastHide < 300;
-    hideTip();
-    if (!t) return;
-    TIP.pending = t;
-    TIP.timer = setTimeout(() => showTip(t), quick ? 0 : 450);
-  });
-  document.addEventListener("mouseout", (e) => { if (!e.relatedTarget) hideTip(); });
-  document.addEventListener("focusin", (e) => {
-    const t = tipOf(e.target);
-    if (t && e.target.matches(":focus-visible")) { hideTip(); showTip(t); }
-  });
-  document.addEventListener("focusout", hideTip);
-  for (const ev of ["mousedown", "keydown", "wheel", "contextmenu"]) document.addEventListener(ev, hideTip, true);
-  window.addEventListener("scroll", hideTip, true);
-  window.addEventListener("blur", hideTip);
-}
-
 async function api(path, body) {
   const r = await fetch(path, body ? {
     method: "POST", headers: { "Content-Type": "application/json", "X-ADE": "1" }, body: JSON.stringify(body),
   } : {});
   const j = await r.json().catch(() => ({}));
-  if (r.status === 403) throw new Error("合言葉が切れた。claude-ade で開き直して");
-  if (!r.ok) throw new Error(j.error || `失敗した（${r.status}）`);
+  const fail = (m) => Object.assign(new Error(m), { status: r.status });
+  if (r.status === 403) throw fail("合言葉が切れた。claude-ade で開き直して");
+  if (!r.ok) throw fail(j.error || `失敗した（${r.status}）`);
   return j;
 }
 
@@ -425,7 +372,7 @@ function buildItems() {
     const display = names[s.sessionId] || (s.nameSource && s.nameSource !== "derived" ? s.name : "") || s.title || s.first || s.name;
     items.set(s.sessionId, {
       sid: s.sessionId, kind: mine ? "recent" : "live", own, name: display, agent: s.name, title: s.title, pid: s.pid,
-      cwd: s.cwd, status: s.status, updated: s.updated, rss: s.rss, entry: s.entry, bg: s.kind === "bg",
+      cwd: s.cwd, start_cwd: s.start_cwd, status: s.status, updated: s.updated, rss: s.rss, entry: s.entry, bg: s.kind === "bg",
       last_user: s.last_user, last_assistant: s.last_assistant,
     });
   }
@@ -434,7 +381,7 @@ function buildItems() {
   for (const r of d.recent) {
     if (items.has(r.sessionId) || jobSids.has(r.sessionId)) continue;
     items.set(r.sessionId, {
-      sid: r.sessionId, kind: "recent", name: names[r.sessionId] || r.title, cwd: r.cwd, status: "done",
+      sid: r.sessionId, kind: "recent", name: names[r.sessionId] || r.title, cwd: r.cwd, start_cwd: r.start_cwd, status: "done",
       updated: r.updated, entry: r.entry, last_user: r.last_user, last_assistant: r.last_assistant,
     });
   }
@@ -478,7 +425,7 @@ function isUnread(key, updated) {
 // 子を持つ行の開閉の印。押すと開閉だけして、会話は開かない
 function twistHTML(sid, twist, n) {
   if (!twist) return "";
-  return `<span class="twist ${twist}" data-twist="${esc(sid)}" data-tip="${twist === "open" ? "子を畳む" : `子を開く（${n}）`}"><svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M3.5 2 7 5 3.5 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`;
+  return `<span class="twist ${twist}" data-twist="${esc(sid)}"><svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M3.5 2 7 5 3.5 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`;
 }
 const depthStyle = (depth) => (depth ? ` data-d="${Math.min(depth, 4)}"` : "");  // 深さは CSS の [data-d] で（インラインの style は CSP で使えない）
 
@@ -489,19 +436,20 @@ function kindTag(kind) {
   return k ? `<span class="kind-tag ${kind}" aria-label="${k[1]}">${k[0]}</span>` : "";
 }
 
-function itemHTML(it, extra = "", depth = 0, twist = "", n = 0, tkey = "") {
-  const working = WORKING.has(it.status);
+function itemHTML(it, extra = "", depth = 0, twist = "", n = 0, tkey = "", kidAsk = false) {
+  // kidAsk: 畳んだ親の子（孫まで）が確認待ち。親の点も確認待ちの輪にして、畳んだままでも気づけるようにする
+  const working = WORKING.has(it.status) || kidAsk;
   const unread = !working && isUnread(it.sid, it.updated);
   // 一覧は題名だけ（マウスを載せても説明は出さない）
   return `<button class="item ${it.sid === S.sel ? "active" : ""} ${unread ? "unread" : ""} ${twist ? "has-kids" : ""} ${extra}"${depthStyle(depth)} data-sid="${esc(it.sid)}">
-    ${twistHTML(tkey || it.sid, twist, n)}<span class="dot ${dotClass(working, unread, it.status === "waiting")}"></span><span class="item-name">${esc(it.name)}</span>${depth ? kindTag((S.data?.forks || {})[it.sid] ? "fork" : "session") : ""}${actsHTML(it)}
+    ${twistHTML(tkey || it.sid, twist, n)}<span class="dot ${dotClass(working, unread, it.status === "waiting" || kidAsk)}"></span><span class="item-name">${esc(it.name)}</span>${depth ? kindTag((S.data?.forks || {})[it.sid] ? "fork" : "session") : ""}${actsHTML(it)}
   </button>`;
 }
 
 // サブエージェントの行。押すと中身を読める（読むだけ）
 function subHTML(a, depth) {
   const tip = [a.type, a.model].filter(Boolean).join(" · ");
-  return `<button class="item child sub ${a.sel === S.sel ? "active" : ""}"${depthStyle(depth)} data-sid="${esc(a.sel)}" data-tip="${esc(tip ? `サブエージェント（${tip}）` : "サブエージェント")}">
+  return `<button class="item child sub ${a.sel === S.sel ? "active" : ""}"${depthStyle(depth)} data-sid="${esc(a.sel)}">
     <span class="dot ${dotClass(a.running, !a.running && isUnread(a.sel, a.updated))}"></span><span class="item-name">${esc(a.desc)}</span>${kindTag("sub")}
   </button>`;
 }
@@ -528,7 +476,7 @@ function actsHTML(it) {
   return actsMarkup(acts);
 }
 function actsMarkup(acts) {
-  return acts.length ? `<span class="item-acts">${acts.map(([k, t, c]) => `<span class="item-act${c}" data-act="${k}" data-tip="${t}" aria-label="${t}">${ICON[k]}</span>`).join("")}</span>` : "";
+  return acts.length ? `<span class="item-acts">${acts.map(([k, t, c]) => `<span class="item-act${c}" data-act="${k}" aria-label="${t}">${ICON[k]}</span>`).join("")}</span>` : "";
 }
 // 一覧から隠すだけ（ファイルはそのまま）。Archive にあるものだけ。元の会話の下の分岐は元の会話と一緒に動く
 function canHide(it) {
@@ -560,8 +508,8 @@ function setHidden(keys, on, msg) {
   const t = Date.now() / 1000;
   const before = keys.map((k) => [k, S.hidden[k]]);
   const save = () => { LS.set("hidden", S.hidden); renderList(); };
-  for (const k of keys) { if (on) S.hidden[k] = t; else delete S.hidden[k]; }
-  for (const k of Object.keys(S.hidden)) if (t - S.hidden[k] > 30 * 86400) delete S.hidden[k];
+  for (const k of keys) { if (on) S.hidden[k] = t; else if (S.hiddenEntries.some((e) => e.hkey === k && isTemp(e.p.path))) S.hidden[k] = -1; else delete S.hidden[k]; }
+  for (const k of Object.keys(S.hidden)) if (S.hidden[k] > 0 && t - S.hidden[k] > 30 * 86400) delete S.hidden[k];
   save();
   if (!on) { toast(msg || "表示に戻した"); return; }
   toast(msg || "非表示にした", { label: "元に戻す", act: () => { for (const [k, v] of before) { if (v == null) delete S.hidden[k]; else S.hidden[k] = v; } save(); } });
@@ -607,9 +555,10 @@ async function groupAct(id, a) {
   } });
 }
 function clearSel() {
+  endNewChat();
   S.sel = "";
   LS.set("sel", "");
-  S.entries = []; S.offset = 0; S.meta = {}; S.run = null; S.pending = null; S.optimistic = null;
+  S.entries = []; S.offset = 0; S.meta = {}; S.run = null; S.cprompt = null; S.pending = null; S.optimistic = [];
   $("#chat").hidden = true;
   $("#empty").hidden = false;
   $("#pin").hidden = true;
@@ -656,6 +605,12 @@ function section(key, title, count, body) {
     <div class="sec-body">${body}</div></div>`;
 }
 
+const PLUS_SVG = '<svg viewBox="0 0 20 20" width="13" height="13" aria-hidden="true"><path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+// 一時フォルダ（/tmp など）。作業の途中で cd しただけの会話や、試験用の使い捨ての会話がここに入る
+const isTemp = (p) => /^\/(?:var\/)?tmp(?:\/|$)/.test(p || "");
+// 一覧のプロジェクトを決めるフォルダ。いまのフォルダが一時フォルダで、始まった場所が別にあるなら、始まった場所を使う
+const placeOf = (it) => (isTemp(it.cwd) && it.start_cwd && !isTemp(it.start_cwd) ? it.start_cwd : it.cwd);
+
 // 会話のフォルダからプロジェクトを決める。~/project/<名前>/ の下は名前ごと（ワークツリーも同じ名前に入る）、
 // ほかのホーム下は一番上のフォルダ、ホームの外はそのフォルダ。フォルダが分からないものは「その他」
 function projectOf(cwd) {
@@ -678,6 +633,20 @@ function perGroup() {
   const n = Math.round(Number(S.per));
   return n >= 3 && n <= 30 ? n : 10;
 }
+// プロジェクトの並びは固定。動きの新しさでは並べ替えない。初めて見たプロジェクトだけ先頭に足して、順番を覚えておく
+// （Active・Archive・非表示の全部を一度に見て足す。セクションごとに足すと、先に描いたほうが下になる）
+function registerGroups(entries) {
+  const seen = new Map();
+  for (const e of entries) seen.set(e.p.key, Math.max(seen.get(e.p.key) || 0, e.t));
+  const fresh = [...seen].filter(([k]) => !S.grpOrder.includes(k)).sort((a, b) => b[1] - a[1]).map(([k]) => k);
+  if (!fresh.length) return;
+  S.grpOrder = [...fresh, ...S.grpOrder].slice(0, 300);
+  LS.set("grpOrder", S.grpOrder);
+}
+function groupOrder(groups) {
+  const rank = new Map(S.grpOrder.map((k, i) => [k, i]));
+  return [...groups.values()].sort((a, b) => (rank.get(a.p.key) ?? 1e9) - (rank.get(b.p.key) ?? 1e9));
+}
 // 1つのセクションの中身をプロジェクトの見出しで分ける。entries は { t: 新しさ, p: プロジェクト, n: 数える行数, sids, html() }
 // 見出しの中は新しい順に最初の N 件だけ出し、選んでいる会話は N 件の外でも隠さない
 function groupedHTML(secKey, entries, acts = false) {
@@ -691,7 +660,7 @@ function groupedHTML(secKey, entries, acts = false) {
   }
   const lim = perGroup();
   let html = "";
-  for (const g of [...groups.values()].sort((a, b) => b.t - a.t)) {
+  for (const g of groupOrder(groups)) {
     const id = `${secKey}:${g.p.key}`;
     const folded = S.grpClosed.has(id);
     const all = S.grpOpen.has(id);
@@ -707,7 +676,7 @@ function groupedHTML(secKey, entries, acts = false) {
     S.grpRows.set(id, { name: g.p.name, rows: g.rows });
     const gacts = acts ? actsMarkup([acts === "hidden" ? ["show", "表示に戻す", ""] : ["hide", "非表示", ""], ...(g.rows.some((e) => e.del.length) ? [["delete", "フォルダの会話を削除", " danger"]] : [])]).replace("item-acts", "grp-acts") : "";
     html += `<div class="grp ${folded ? "closed" : ""}">
-      <button type="button" class="grp-title ${acts ? "has-acts" : ""}" data-grp="${esc(id)}" data-tip="${esc(short(g.p.path))}" aria-expanded="${folded ? "false" : "true"}"><span class="chev">▾</span><span class="grp-name">${esc(g.p.name)}</span><span class="count">${g.n}</span>${gacts}</button>
+      <button type="button" class="grp-title ${acts ? "has-acts" : ""}" data-grp="${esc(id)}" aria-expanded="${folded ? "false" : "true"}"><span class="chev">▾</span><span class="grp-name">${esc(g.p.name)}</span>${acts === "hidden" || !g.p.path ? `<span class="count">${g.n}</span>` : `<span class="grp-new" role="button" data-new="${esc(g.p.path)}" aria-label="${esc(g.p.name)} で新しい会話">${PLUS_SVG}</span>`}${gacts}</button>
       <div class="grp-body">${body}</div></div>`;
   }
   return html;
@@ -754,7 +723,17 @@ function renderList() {
   for (const [k, u] of seenAll) {
     if (!S.seen[k]) { S.seen[k] = u || 1; seenChanged = true; }
   }
-  if (S.sel && seenAll.has(S.sel)) { S.seen[S.sel] = Math.max(S.seen[S.sel] || 0, seenAll.get(S.sel) || 0); seenChanged = true; }
+  // 開いている会話は既読にする。値が進んだときだけ書く（前は一覧を描くたびに毎回 localStorage へ書いていた）
+  if (S.sel && seenAll.has(S.sel)) {
+    const u = seenAll.get(S.sel) || 0;
+    if (u > (S.seen[S.sel] || 0)) { S.seen[S.sel] = u; seenChanged = true; }
+  }
+  // 一覧から消えて8日たったものは落とす（剪定しないと使うほど増え、書くたびに重くなる）。1日1回
+  const nowS = Date.now() / 1000;
+  if (nowS - (S.seenPruned || 0) > 86400) {
+    S.seenPruned = nowS;
+    for (const k of Object.keys(S.seen)) if (!seenAll.has(k) && S.seen[k] < nowS - 8 * 86400) { delete S.seen[k]; seenChanged = true; }
+  }
   if (seenChanged) LS.set("seen", S.seen);
 
   const order = [];
@@ -791,6 +770,7 @@ function renderList() {
     if (j.sessionId && itemSids.has(j.sessionId)) continue;
     let p = j.sessionId && jp[j.sessionId] && S.items.has(jp[j.sessionId]) ? jp[j.sessionId] : "";
     if (!p) { const pi = byName.get(d.links[j.name]); p = pi ? pi.sid : ""; }  // team の状況表に書いた司令塔の名前でも引く
+    j.nested = !!p;   // 親の下に出る子（玉には出さない）
     if (p) { if (!kidJobs.has(p)) kidJobs.set(p, []); kidJobs.get(p).push(j); } else freeJobs.push(j);
   }
   const kidsOf = (it) => ({
@@ -823,6 +803,12 @@ function renderList() {
     descend(it, (c) => { t = Math.max(t, c.updated || 0); });
     for (const j of kidsOf(it).jobs) t = Math.max(t, j.updated || 0);
     return t;
+  };
+  // 子（孫まで）に確認待ち（許可・質問）がいるか
+  const kidsAsk = (it, depth = 0) => {
+    if (depth > 4) return false;
+    const k = kidsOf(it);
+    return k.items.some((c) => c.status === "waiting" || kidsAsk(c, depth + 1)) || k.jobs.some((j) => j.state === "blocked");
   };
   const treeOpen = (it) => S.treeOpen.has(it.sid) || (!S.treeShut.has(it.sid) && kidsBusy(it));
   // 子の会話と子のジョブを名前で束ねる。team スキルで作り直した子は同じ名前の会話・ジョブが何本もできるので、
@@ -858,7 +844,7 @@ function renderList() {
     order.push(it.sid);
     // 古い同名の束を持つ子は、自分の子が無ければその束の開閉を自分の印で出す
     const tw = n ? (open ? "open" : "shut") : extra ? extra.twist : "";
-    let h = itemHTML(it, depth ? "child" : "", depth, tw, n || (extra ? extra.n : 0), n ? it.sid : extra ? extra.key : "");
+    let h = itemHTML(it, depth ? "child" : "", depth, tw, n || (extra ? extra.n : 0), n ? it.sid : extra ? extra.key : "", n > 0 && !open && kidsAsk(it));
     if (depth > 3) return h;
     if (open) {
       for (const g of groups) {
@@ -894,42 +880,147 @@ function renderList() {
   });
   const liveEntries = [];
   for (const it of live) {
-    liveEntries.push({ t: lastOf(it), p: projectOf(it.cwd), n: treeRows(it), sids: treeSids(it), html: () => tree(it) });
+    liveEntries.push({ t: lastOf(it), p: projectOf(placeOf(it)), n: treeRows(it), sids: treeSids(it), html: () => tree(it) });
   }
   for (const j of orphans) liveEntries.push(jobEntry(j));
   const liveRows = liveEntries.reduce((n, e) => n + e.n, 0);
   S.grpRows = new Map();
-  html += section("live", "Active", liveRows, groupedHTML("live", liveEntries) || `<div class="list-empty">今の作業はない</div>`);
   // Archive: しばらく動いていない会話（7日以内）、完了・停止・失敗したジョブ、手でアーカイブしたもの。非表示にしたものは一覧に出さず、設定の「非表示を見る」から開く
   const archEntries = [
     ...topLevel.filter((it) => !isActive(it)).map((it) => {
       const fam = [it];
       descend(it, (c) => fam.push(c));
       return {
-        t: lastOf(it), p: projectOf(it.cwd), n: 1, sids: treeSids(it), hkey: it.sid, obj: it,
+        t: lastOf(it), p: projectOf(placeOf(it)), n: 1, sids: treeSids(it), hkey: it.sid, obj: it,
         del: fam.filter(canDelete).map((x) => x.sid),
         html: () => tree(it),
       };
     }),
     ...finishedJobs.map((j) => jobEntry(j, true)),
   ];
-  for (const e of archEntries) { e.hidden = !!S.hidden[e.hkey] && e.t <= S.hidden[e.hkey]; e.obj.hidden = e.hidden; }
+  for (const e of archEntries) {
+    const h = S.hidden[e.hkey];   // 手で隠した時刻。-1 は「一時フォルダの会話を手で表示に戻した」印
+    e.hidden = h === -1 ? false : h ? e.t <= h : isTemp(e.p.path);   // 一時フォルダだけの会話は、触っていなければ最初から非表示
+    e.obj.hidden = e.hidden;
+  }
   const shownEntries = archEntries.filter((e) => !e.hidden);
   S.hiddenEntries = archEntries.filter((e) => e.hidden);  // 全部（ダイアログ側で並べる）
+  registerGroups([...liveEntries, ...archEntries])
+  html += section("live", "Active", liveRows, groupedHTML("live", liveEntries) || `<div class="list-empty">今の作業はない</div>`);
   html += section("recent", "Archive", shownEntries.length, groupedHTML("recent", shownEntries, true) || `<div class="list-empty">なし</div>`);
 
   const list = $("#list");
-  const top = list.scrollTop;
-  list.innerHTML = html;
-  list.scrollTop = top;
+  if (list._html !== html) {                     // 同じなら作り直さない（ホバー・フォーカス・回転の動きを保つ）
+    const top = list.scrollTop;
+    list.innerHTML = html;
+    list.scrollTop = top;
+    list._html = html;
+  }
   S.order = order.slice();  // このあと非表示のダイアログを描くときに order へ足されても、Alt+↑↓ の並びには入れない
   renderHidden();
+  renderInbox();
+  applyPeek();
 
   // タブの題名と空の画面の数
   const busy = d.live.filter((s) => s.status === "busy").length;
   const waiting = d.live.filter((s) => s.status === "waiting").length + d.jobs.filter((j) => j.state === "blocked").length;
   document.title = waiting ? `(${waiting}) Claude ADE` : "Claude ADE";
   $("#empty-stats").textContent = `実行中のセッション ${d.live.length}・作業中 ${busy}・確認待ち ${waiting}`;
+}
+
+// ---------------------------------------------------------------- 待っているセッションの玉（入力欄の上）
+
+const INBOX_MAX = 12;
+// 待っているセッション: 確認待ち（ask）と、終わって未読（fresh）。いま開いている会話・非表示のもの・親の下に出る子は数えない
+function inboxList() {
+  const d = S.data;
+  if (!d) return [];
+  const m = new Map();
+  const put = (sid, name, ask, fresh, t) => {
+    if (!sid || sid === S.sel || (!ask && !fresh)) return;
+    const o = m.get(sid);
+    if (o) { o.ask = o.ask || ask; o.fresh = o.fresh || fresh; return; }
+    m.set(sid, { sid, name, ask, fresh, t });
+  };
+  for (const it of S.items.values()) {
+    if (it.hidden || it.nested) continue;
+    const working = WORKING.has(it.status);
+    put(it.sid, it.name, it.status === "waiting", !working && isUnread(it.sid, it.updated), it.updated || 0);
+  }
+  for (const j of d.jobs || []) {
+    if (!j.sessionId || S.hidden["job:" + j.id] || j.nested || S.items.get(j.sessionId)?.nested) continue;
+    const working = JOB_WORKING.has(j.state);
+    put(j.sessionId, j.name, j.state === "blocked", !working && isUnread(j.sessionId, j.updated), j.updated || 0);
+  }
+  const now = Date.now() / 1000;
+  for (const e of m.values()) {
+    if (!S.inboxAt.has(e.sid)) S.inboxAt.set(e.sid, e.t || now);
+    e.at = S.inboxAt.get(e.sid);
+  }
+  for (const k of [...S.inboxAt.keys()]) if (!m.has(k)) S.inboxAt.delete(k);
+  return [...m.values()].sort((a, b) => a.at - b.at);
+}
+// 玉の描き直し。既にある玉は作り直さず（動きを保つ）、増えた玉だけぽんと出し、消える玉はふくらんで消す
+function renderInbox() {
+  const box = $("#inbox");
+  if (!box) return;
+  const all = inboxList();
+  const want = all.slice(0, INBOX_MAX);
+  const keep = new Set(want.map((e) => e.sid));
+  for (const el of [...box.querySelectorAll(".orb")]) {
+    if (!keep.has(el.dataset.orb) && !el.classList.contains("out")) {
+      el.classList.add("out");
+      setTimeout(() => { el.remove(); syncInboxVisible(); }, 260);
+    }
+  }
+  const cur = [...box.querySelectorAll(".orb:not(.out)")];
+  const have = new Map(cur.map((el) => [el.dataset.orb, el]));
+  want.forEach((e, i) => {
+    let el = have.get(e.sid);
+    if (!el) {
+      el = document.createElement("button");
+      el.type = "button";
+      el.dataset.orb = e.sid;
+    }
+    const cls = `orb ${e.ask ? "orb-ask" : "orb-green"}`;
+    if (el.className.replace(" out", "") !== cls) el.className = cls;
+    el.style.setProperty("--i", String(i));
+    const nm = (e.name || e.sid.slice(0, 8)).replace(/\s+/g, " ");
+    el.setAttribute("aria-label", `${e.ask ? "確認待ち" : "終わった"}：${nm.length > 36 ? nm.slice(0, 36) + "…" : nm}`);
+    have.set(e.sid, el);
+  });
+  // 並びが違うときだけ入れ直す（入れ直すと動きが最初からになる）
+  const order = want.map((e) => have.get(e.sid));
+  const now = [...box.querySelectorAll(".orb:not(.out)")];
+  if (order.length !== now.length || order.some((el, i) => el !== now[i])) {
+    const more = box.querySelector(".orb-more");
+    for (const el of order) box.insertBefore(el, more);
+  }
+  let more = box.querySelector(".orb-more");
+  if (all.length > INBOX_MAX) {
+    if (!more) { more = document.createElement("span"); more.className = "orb-more"; box.appendChild(more); }
+    more.textContent = `+${all.length - INBOX_MAX}`;
+  } else if (more) more.remove();
+  syncInboxVisible();
+}
+function syncInboxVisible() {
+  const box = $("#inbox");
+  box.hidden = !box.querySelector(".orb");
+}
+// 玉に載せたセッションの行を、左の一覧で光らせる（一覧が描き直されても付け直す）
+function applyPeek() {
+  document.querySelectorAll("#list .item.peek").forEach((n) => { if (n.dataset.sid !== S.peek) n.classList.remove("peek"); });
+  if (!S.peek) return;
+  for (const n of document.querySelectorAll("#list .item")) {
+    if (n.dataset.sid === S.peek && !n.classList.contains("peek")) {
+      n.classList.add("peek");
+      n.scrollIntoView({ block: "nearest" });
+    }
+  }
+}
+function setPeek(sid) {
+  S.peek = sid || "";
+  applyPeek();
 }
 
 // ---------------------------------------------------------------- 右の見出し
@@ -988,11 +1079,11 @@ function displayOf(agent) {
 
 function stepTool(e, r, live) {
   const st = r ? (r.err ? "err" : "ok") : live ? "run" : "wait";
-  const open = S.open.has(e.id);
   const peek = r ? peekOf(e, r) : "";
-  return `<div class="step tool ${open ? "open" : ""}" data-id="${esc(e.id)}">
+  // 開閉（S.open）は HTML に入れず、描いたあとに applyOpen で付ける（開閉しただけでかたまりが作り直されないように）
+  return `<div class="step tool" data-id="${esc(e.id)}">
     <span class="tl ${st}"></span>
-    <button class="tool-row" type="button" data-tool="${esc(e.id)}" data-tip="${esc(peek.slice(0, 240))}"><span class="tool-name">${esc(e.name)}</span>${e.to ? `<span class="tool-to" data-tip="送り先の名前: ${esc(e.to)}">→ ${esc(displayOf(e.to))}</span>` : ""}<span class="tool-sum">${esc(e.sum)}</span>${r && r.err ? `<span class="tool-err">失敗</span>` : ""}<span class="chev">▶</span></button>
+    <button class="tool-row" type="button" data-tool="${esc(e.id)}"><span class="tool-name">${esc(e.name)}</span>${e.to ? `<span class="tool-to">→ ${esc(displayOf(e.to))}</span>` : ""}<span class="tool-sum">${esc(e.sum)}</span>${r && r.err ? `<span class="tool-err">失敗</span>` : ""}<span class="chev">▶</span></button>
     <div class="tool-detail"><div class="io"><span class="io-l">IN</span><pre>${esc(e.detail || e.sum)}</pre>${r ? `<span class="io-l">OUT</span><pre class="${r.err ? "err" : ""}">${esc(r.text || "（出力なし）")}${r.more ? "\n…" : ""}</pre>` : ""}</div></div>
   </div>`;
 }
@@ -1007,13 +1098,17 @@ function stepTools(list, results, lastTool, running) {
   const count = new Map();
   for (const e of list) { const n = String(e.name).split(" · ")[0]; count.set(n, (count.get(n) || 0) + 1); }
   const names = [...count].map(([n, c]) => (c > 1 ? `${n} ×${c}` : n)).join(" · ");
-  const open = S.open.has(gid);
   const errs = rs.filter((r) => r && r.err).length;
-  return `<div class="step tools ${open ? "open" : ""}">
+  return `<div class="step tools">
     <span class="tl ${st}"></span>
     <button class="tool-row" type="button" data-tool="${esc(gid)}"><span class="tool-name">ツール ${list.length} 回</span><span class="tool-sum">${esc(names)}</span>${errs ? `<span class="tool-err">失敗 ${errs}</span>` : ""}<span class="chev">▶</span></button>
     <div class="tools-body">${list.map((e) => stepTool(e, results.get(e.tool), running && e === lastTool)).join("")}</div>
   </div>`;
+}
+// 開いているツール（S.open）に open を付ける。描き直したかたまりだけに使う
+function applyOpen(root) {
+  if (!S.open.size) return;
+  for (const row of root.querySelectorAll("[data-tool]")) if (S.open.has(row.dataset.tool)) row.parentElement.classList.add("open");
 }
 
 function stepSay(e) {
@@ -1030,44 +1125,105 @@ function toBottom() {
   $("#to-bottom").hidden = true;
 }
 
-function renderLog(forceBottom) {
-  const stick = forceBottom || nearBottom();
+// 会話を「かたまり」（1ターンぶんの返答・1つの発言・区切り）の並びにする。key はかたまりの最初の項目の id。
+// ターンは中の1歩（返答の文、続けて使ったツールのまとまり）も parts に持つ（1ターンが何百歩も続く会話で、追記のたびにターン全体を作り直さないため）
+function logBlocks() {
   const results = new Map();
   for (const e of S.entries) if (e.k === "result") results.set(e.tool, e);
   const running = S.run && S.run.state === "running";
-  const lastTool = [...S.entries].reverse().find((e) => e.k === "tool");
-  let html = S.truncated ? `<div class="trunc">これより前は省略している</div>` : "";
-  let inTurn = false;
-  let tools = [];
-  const flush = () => { if (tools.length) { html += stepTools(tools, results, lastTool, running); tools = []; } };
+  let lastTool = null;
+  for (let i = S.entries.length - 1; i >= 0; i--) if (S.entries[i].k === "tool") { lastTool = S.entries[i]; break; }
+  const blocks = [];
+  const used = new Map();
+  const uniq = (key) => { const n = used.get(key) || 0; used.set(key, n + 1); return n ? `${key}#${n}` : key; };
+  const push = (key, html, parts) => blocks.push({ key: uniq(key), html, parts });
+  if (S.truncated) push("trunc", `<div class="trunc">これより前は省略している</div>`);
+  let parts = [], turnKey = "", tools = [];
+  const flush = () => { if (tools.length) { parts.push({ key: uniq("g:" + tools[0].id), html: stepTools(tools, results, lastTool, running) }); tools = []; } };
+  const close = () => {
+    flush();
+    if (turnKey) { push(turnKey, `<div class="turn">${parts.map((p) => p.html).join("")}</div>`, parts); parts = []; turnKey = ""; }
+  };
   for (const e of S.entries) {
     if (e.k === "result") continue;
     if (e.k === "say" || e.k === "tool") {
-      if (!inTurn) { html += `<div class="turn">`; inTurn = true; }
+      if (!turnKey) turnKey = "t:" + e.id;
       if (e.k === "tool") { tools.push(e); continue; }
       flush();
-      html += stepSay(e);
+      parts.push({ key: uniq("s:" + e.id), html: stepSay(e) });
       continue;
     }
-    flush();
-    if (inTurn) { html += "</div>"; inTurn = false; }
+    close();
     if (e.k === "user") {
-      const from = e.from ? `<span class="from" data-tip="送り先の名前: ${esc(e.from)}">${esc(displayOf(e.from))} から届いた依頼</span>` : "";
+      const from = e.from ? `<span class="from">${esc(displayOf(e.from))} から届いた依頼</span>` : "";
       const note = e.mid ? "作業の途中で送った · " : "";
       const pinText = (e.from ? `${displayOf(e.from)} から: ` : "") + (e.text || (e.images ? `画像 ${e.images} 枚` : ""));
-      html += `<div class="msg user ${e.from ? "xmsg" : ""}" data-pin="${esc(pinText.slice(0, 400))}"><div class="ubox">${from}${esc(e.text)}${e.images ? thumbs(e.id, e.images) : ""}</div><div class="when">${esc(note + hm(e.ts))}</div></div>`;
+      push("u:" + e.id, `<div class="msg user ${e.from ? "xmsg" : ""}" data-pin="${esc(pinText.slice(0, 400))}"><div class="ubox">${from}${esc(e.text)}${e.images ? thumbs(e.id, e.images) : ""}</div><div class="when">${esc(note + hm(e.ts))}</div></div>`);
     } else if (e.k === "command") {
-      html += `<div class="command"><span>${esc(e.text)}</span></div>`;
+      push("c:" + e.id, `<div class="command"><span>${esc(e.text)}</span></div>`);
     } else if (e.k === "divider") {
-      html += `<div class="divider">${esc(e.text)}</div>`;
+      push("d:" + e.id, `<div class="divider">${esc(e.text)}</div>`);
     }
   }
-  flush();
-  if (inTurn) html += "</div>";
-  if (!S.entries.length && !S.optimistic && !(S.run && S.run.state === "running")) {
-    html += `<div class="trunc">まだ会話がない</div>`;
+  close();
+  if (!S.entries.length && !S.optimistic.length && !running) push("empty", `<div class="trunc">まだ会話がない</div>`);
+  return blocks;
+}
+
+// 作った要素に、もとになったかたまりの key と HTML を覚えさせる（次に描くとき同じなら触らない）
+function markBlock(el, b) {
+  el._key = b.key;
+  el._html = b.html;
+  if (b.parts) [...el.children].forEach((c, i) => markBlock(c, b.parts[i]));
+}
+// box の子を blocks の並びに合わせる。同じ HTML の子は触らず、変わった・増えた子だけ作って入れ替える。
+// ターンは中の1歩ごとに同じことをする。el を持つかたまり（確認カード）はその要素をそのまま置く
+function patchBlocks(box, blocks) {
+  const old = new Map();
+  for (const el of box.children) if (el._key) old.set(el._key, el);
+  if (!old.size && !blocks.some((b) => b.el)) {
+    // 会話を開いた直後など、使い回せるものが無いときはまとめて1回で入れる
+    box.innerHTML = blocks.map((b) => b.html).join("");
+    [...box.children].forEach((el, i) => markBlock(el, blocks[i]));
+    applyOpen(box);
+    return;
   }
-  $("#log").innerHTML = html;
+  const keep = new Set();
+  const plan = blocks.map((b) => {
+    if (b.el) { keep.add(b.el); return b.el; }
+    const el = old.get(b.key);
+    if (!el || keep.has(el)) return null;
+    if (el._html !== b.html) {
+      if (!b.parts) return null;
+      patchBlocks(el, b.parts);       // 同じターンに歩みが足された・変わった
+      el._html = b.html;
+    }
+    keep.add(el);
+    return el;
+  });
+  const make = (b) => {
+    const t = document.createElement("template");
+    t.innerHTML = b.html;
+    const el = t.content.firstElementChild;
+    markBlock(el, b);
+    applyOpen(el);
+    return el;
+  };
+  let at = box.firstChild;
+  blocks.forEach((b, i) => {
+    while (at && !keep.has(at)) { const n = at.nextSibling; at.remove(); at = n; }   // 使わなくなったものは先に外す（残すものを動かさないため）
+    const el = plan[i];
+    if (!el) box.insertBefore(make(b), at);
+    else if (el === at) at = at.nextSibling;
+    else box.insertBefore(el, at);
+  });
+  while (at) { const n = at.nextSibling; at.remove(); at = n; }
+}
+
+// 会話ログを描く。前と同じかたまりは触らない（全部作り直すと 800 件で約 30ms かかり、読んでいる途中の文字の選択も消えるため）
+function renderLog(forceBottom) {
+  const stick = forceBottom || nearBottom();
+  patchBlocks($("#log"), logBlocks());
   if (stick) toBottom();
   else $("#to-bottom").hidden = false;
   updatePin();
@@ -1103,10 +1259,15 @@ function queuePin() {
 
 function renderLive() {
   const stick = nearBottom();
-  let html = "";
-  if (S.optimistic) {
-    html += `<div class="msg user"><div class="ubox">${esc(S.optimistic.text)}${(S.optimistic.images || []).length ? localThumbs(S.optimistic.images) : ""}</div><div class="when">送信中</div></div>`;
+  // かたまりごとに描いて、前と同じものは触らない（送った直後の吹き出しの画像は data URL で大きいので、返答が流れるたびに作り直さない）
+  const blocks = [];
+  const keys = new Map();
+  for (const o of S.optimistic) {
+    const k = `o:${o.at}`, n = keys.get(k) || 0;
+    keys.set(k, n + 1);
+    blocks.push({ key: n ? `${k}#${n}` : k, html: `<div class="msg user"><div class="ubox">${esc(o.text)}${(o.images || []).length ? localThumbs(o.images) : ""}</div><div class="when">送信中</div></div>` });
   }
+  let html = "";
   const r = S.run;
   const running = r && r.state === "running";
   const steps = [];
@@ -1115,21 +1276,22 @@ function renderLive() {
   if (running) {
     steps.push(`<div class="step"><span class="tl run"></span><div class="live-act"><span class="spark-spin">✻</span><span>${esc(r.activity || "考え中")}…</span><span class="elapsed">${secs(Date.now() / 1000 - r.started)}</span></div></div>`);
   }
-  if (steps.length) html += `<div class="turn">${steps.join("")}</div>`;
+  if (steps.length) blocks.push({ key: "turn", html: `<div class="turn">${steps.join("")}</div>` });
   if (r && !running && r.ended && Date.now() / 1000 - r.ended < 600) {
-    if (r.state === "error") html += `<div class="run-err">${esc(r.error || "失敗した")}</div>`;
-    else if (r.state === "stopped") html += `<div class="run-end">止めた</div>`;
+    if (r.state === "error") html = `<div class="run-err">${esc(r.error || "失敗した")}</div>`;
+    else if (r.state === "stopped") html = `<div class="run-end">止めた</div>`;
     else if (r.result) {
-      html += `<div class="run-end">完了 · ${secs((r.result.ms || 0) / 1000)}</div>`;
+      html = `<div class="run-end">完了 · ${secs((r.result.ms || 0) / 1000)}</div>`;
     }
   }
-  $("#live").innerHTML = html;
+  if (html) blocks.push({ key: "end", html });
   // claude からの確認（許可・選択式の質問）。選びかけ・書きかけを消さないよう、同じ確認のあいだはカードを作り直さない
-  const pr = running && r.prompt;
+  const pr = running && r.prompt ? r.prompt : S.cprompt;
   if (pr) {
-    if (!S.promptEl || S.promptEl.dataset.id !== pr.id) S.promptEl = promptCard(r);
-    $("#live").appendChild(S.promptEl);
+    if (!S.promptEl || S.promptEl.dataset.id !== pr.id) S.promptEl = promptCard(running && r.prompt ? r : { sid: S.sel, prompt: pr });
+    blocks.push({ key: "prompt", el: S.promptEl });
   } else S.promptEl = null;
+  patchBlocks($("#live"), blocks);
   if (stick) toBottom();
 }
 
@@ -1138,6 +1300,7 @@ function promptCard(r) {
   const el = document.createElement("div");
   el.className = `pcard pc-${p.kind}`;
   el.dataset.id = p.id;
+  if (p.child) el.dataset.child = "1";
   if (p.kind === "ask") {
     const qs = p.questions || [];
     // 選択肢は番号つきの素朴な一覧にする（色の帯や見出しで飾らない）。「(Recommended)」は小さな「おすすめ」に置き換える
@@ -1169,11 +1332,16 @@ function promptCard(r) {
       ok.hidden = !(needOk || [...el.querySelectorAll(".pc-other")].some((x) => x.value.trim()));
       ok.disabled = !ready();
     };
+    // 子セッションへは、ラベルの文字ではなく番号で渡す（子の画面は数字キーで選ぶため）
+    const choice = (qi) => {
+      const box = el.querySelector(`.pc-q[data-i="${qi}"]`);
+      return { i: [...box.querySelectorAll('.pc-opt[aria-pressed="true"]')].map((b) => +b.dataset.j), other: box.querySelector(".pc-other").value.trim() };
+    };
     const submit = () => {
       if (!ready()) return;
       const answers = {};
       qs.forEach((q, i) => { answers[q.question] = pick(i); });
-      sendAnswer(r, p, true, answers);
+      sendAnswer(r, p, true, answers, "", qs.map((_, i) => choice(i)));
     };
     el.addEventListener("click", (ev) => {
       const b = ev.target.closest(".pc-opt");
@@ -1207,13 +1375,14 @@ function promptCard(r) {
     const plan = typeof p.input.plan === "string" ? p.input.plan : "";
     const body = plan ? `<div class="pc-plan md">${md(plan)}</div>`
       : `${p.summary ? `<div class="pc-sum">${esc(p.summary)}</div>` : ""}${p.detail ? `<pre class="pc-detail">${esc(p.detail)}</pre>` : ""}`;
-    el.innerHTML = `<div class="pc-head">${esc(plan ? "この計画で進めていい？" : `${p.label} を使っていい？`)}</div>
+    el.innerHTML = `<div class="pc-head">${esc(plan ? "この計画で進めていい？" : p.tool ? `${p.label} を使っていい？` : "子セッションが確認を待っている")}</div>
       ${p.title && !plan && p.title !== p.summary ? `<div class="pc-title">${esc(p.title)}</div>` : ""}${body}
-      <div class="pc-acts"><input class="pc-why" type="text" placeholder="拒否する理由（書かなくてもよい）" autocomplete="off">
-      <button type="button" class="ghost pc-no">拒否</button><button type="button" class="ghost pc-ok">許可</button></div>`;
+      ${p.readonly ? `<div class="pc-note">この確認は、子の画面（ターミナルで claude attach ${esc(p.job)}）で答える</div>`
+        : `<div class="pc-acts">${p.child ? "" : `<input class="pc-why" type="text" placeholder="拒否する理由（書かなくてもよい）" autocomplete="off">`}
+      <button type="button" class="ghost pc-no">拒否</button><button type="button" class="ghost pc-ok">許可</button></div>`}`;
     el.addEventListener("click", (ev) => {
       if (ev.target.closest(".pc-ok")) sendAnswer(r, p, true, null);
-      if (ev.target.closest(".pc-no")) sendAnswer(r, p, false, null, el.querySelector(".pc-why").value.trim());
+      if (ev.target.closest(".pc-no")) sendAnswer(r, p, false, null, el.querySelector(".pc-why")?.value.trim() || "");
     });
     el.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter" && !ev.isComposing && ev.target.closest(".pc-why")) { ev.preventDefault(); sendAnswer(r, p, false, null, ev.target.value.trim()); }
@@ -1227,18 +1396,22 @@ document.addEventListener("keydown", (ev) => {
   const el = S.promptEl;
   if (!el || !el.isConnected || ev.ctrlKey || ev.metaKey || ev.altKey || ev.isComposing || !/^[1-9]$/.test(ev.key)) return;
   if (ev.target.closest && ev.target.closest("input, textarea, select, [contenteditable]")) return;
+  if (el.dataset.child) return;     // 子への答えは取り消せないので、うっかりの数字キーでは送らない（クリックで選ぶ）
   const b = el.querySelectorAll('.pc-q[data-i="0"] .pc-opt')[+ev.key - 1];
   if (b && !b.disabled) { ev.preventDefault(); b.click(); }
 });
 
-async function sendAnswer(r, p, allow, answers, message = "") {
-  if (!S.promptEl) return;
-  S.promptEl.querySelectorAll("button, input").forEach((x) => { x.disabled = true; });
+async function sendAnswer(r, p, allow, answers, message = "", choices = []) {
+  const card = S.promptEl;
+  if (!card) return;
+  card.querySelectorAll("button, input").forEach((x) => { x.disabled = true; });
+  if (p.child) toast("子セッションに答えを送っている");
   try {
-    await api("/api/answer", { sid: r.sid, id: p.id, allow, answers: answers || {}, message });
+    await api("/api/answer", { sid: r.sid, id: p.id, allow, answers: answers || {}, message, choices });
+    if (p.child && S.cprompt && S.cprompt.id === p.id) { S.cprompt = null; renderLive(); updateComposer(); }
   } catch (e) {
     toast(e.message);
-    if (S.promptEl) S.promptEl.querySelectorAll("button, input").forEach((x) => { x.disabled = false; });
+    if (card.isConnected) card.querySelectorAll("button, input").forEach((x) => { x.disabled = false; });   // 作り直された別のカードは触らない
   }
 }
 
@@ -1247,7 +1420,9 @@ function tick() {
   if (el && S.run && S.run.state === "running") el.textContent = secs(Date.now() / 1000 - S.run.started);
   let changed = false;
   if (S.pending && Date.now() - S.pending.at > 4000) { S.pending = null; changed = true; }
-  if (S.optimistic && Date.now() - S.optimistic.at > 60000) { S.optimistic = null; changed = true; }
+  // 返答中に直接渡した指示は、claude が読むまで（長いツールの実行中など）消さない。返答が終われば onRun が消す
+  const opt = S.optimistic.filter((o) => o.inject || Date.now() - o.at <= 60000);
+  if (opt.length !== S.optimistic.length) { S.optimistic = opt; changed = true; }
   if (changed) renderLive();
 }
 
@@ -1257,7 +1432,8 @@ const IMG_OK = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const ATTACH_MAX = 5;
 const IMG_B64_MAX = 6_500_000;
 
-const attached = () => S.attachBy[S.sel] || [];
+const draftKey = () => S.sel || (S.newChat ? "new" : "");   // 新しい会話（まだ sid が無い）の下書き・添付は "new" に置く
+const attached = () => S.attachBy[draftKey()] || [];
 
 function thumbs(id, n) {
   const sid = encodeURIComponent(S.sel);
@@ -1274,7 +1450,7 @@ function renderAttach() {
   const box = $("#attach");
   const list = attached();
   box.hidden = !list.length;
-  box.innerHTML = list.map((a, i) => `<div class="att"><img alt="画像 ${i + 1}" src="${esc(a.url)}"><button type="button" data-rm="${i}" aria-label="外す" data-tip="外す">×</button></div>`).join("");
+  box.innerHTML = list.map((a, i) => `<div class="att"><img alt="画像 ${i + 1}" src="${esc(a.url)}"><button type="button" data-rm="${i}" aria-label="外す">×</button></div>`).join("");
   updateComposer();
 }
 
@@ -1308,19 +1484,24 @@ async function prepImage(file) {
   return { media_type: m[1], data: m[2], url };
 }
 
-async function addImages(files) {
-  if (!S.sel || composerState().off) return;
-  const sid = S.sel;
+let attachChain = Promise.resolve();
+function addImages(files) {
+  const sid = draftKey();   // 新しい会話の下書きには "new"
+  if (!sid || composerState().off) return;
   const imgs = files.filter((f) => f.type.startsWith("image/"));
   if (!imgs.length) return;
-  for (const f of imgs) {
-    if ((S.attachBy[sid] || []).length >= ATTACH_MAX) { toast(`画像は${ATTACH_MAX}枚まで`); break; }
-    try {
-      const a = await prepImage(f);
-      (S.attachBy[sid] ||= []).push(a);
-    } catch { toast("この画像は読み込めなかった"); }
-  }
-  if (S.sel === sid) renderAttach();
+  // 貼った順に1回ずつ読み込む。続けて貼ると、前の画像を読み込んでいるあいだに枚数を数えて上限を超えてしまう
+  attachChain = attachChain.then(async () => {
+    for (const f of imgs) {
+      if ((S.attachBy[sid] || []).length >= ATTACH_MAX) { toast(`画像は${ATTACH_MAX}枚まで`); break; }
+      try {
+        const a = await prepImage(f);
+        (S.attachBy[sid] ||= []).push(a);
+      } catch { toast("この画像は読み込めなかった"); }
+    }
+    if (draftKey() === sid) renderAttach();
+  }).catch((e) => console.error(e));   // 1回失敗しても、次に貼った画像は読み込む
+  return attachChain;
 }
 
 function openLightbox(src) {
@@ -1359,7 +1540,7 @@ function setupImages() {
   });
   $("#attach").addEventListener("click", (e) => {
     const rm = e.target.closest("[data-rm]");
-    if (rm) { (S.attachBy[S.sel] || []).splice(+rm.dataset.rm, 1); renderAttach(); $("#input").focus(); return; }
+    if (rm) { (S.attachBy[draftKey()] || []).splice(+rm.dataset.rm, 1); renderAttach(); $("#input").focus(); return; }
     const im = e.target.closest("img");
     if (im) openLightbox(im.src);
   });
@@ -1393,13 +1574,13 @@ function renderQueue() {
   const note = !running ? (run.queue_note || "") : "";
   let h = "";
   // 見出しは出さない。止まっているときだけ、理由と「続きを送る」を1行で出す（外すと復旧できなくなる）
-  if (!running) h += `<div class="q-head">${note ? `<span class="q-note" data-tip="${esc(note)}">${esc(note)}</span>` : `<span class="grow"></span>`}<button type="button" class="q-btn primary" data-q="resume">続きを送る</button></div>`;
+  if (!running) h += `<div class="q-head">${note ? `<span class="q-note">${esc(note)}</span>` : `<span class="grow"></span>`}<button type="button" class="q-btn primary" data-q="resume">続きを送る</button></div>`;
   q.forEach((it, i) => {
     const first = (it.text.split("\n").find((l) => l.trim()) || "").trim();
     const label = first || (it.images ? "（画像だけ）" : "");
-    h += `<div class="q-item"><span class="q-n">${i + 1}</span><span class="q-t" data-tip="${esc(it.text)}">${esc(label)}</span>`
+    h += `<div class="q-item"><span class="q-n">${i + 1}</span><span class="q-t">${esc(label)}</span>`
       + (it.images ? queueImgsHTML(it) : "")
-      + `<button type="button" class="q-x" data-q="remove" data-id="${esc(it.id)}" aria-label="消す" data-tip="消す">×</button></div>`;
+      + `<button type="button" class="q-x" data-q="remove" data-id="${esc(it.id)}" aria-label="消す">×</button></div>`;
   });
   // 返答のたびに呼ばれるので、中身が同じなら作り直さない（画像のちらつきと再取得を避ける）
   if (box._sig === h) return;
@@ -1426,25 +1607,30 @@ function composerState() {
   if (S.sel.includes("~")) return { off: true, hint: "サブエージェントの会話は読むだけ", running: false };
   // 動いている claude --bg の子には、子の画面へ直接打ち込む（サーバーが claude attach で送る）
   if (it && it.kind === "live" && it.bg && !it.own) {
-    if (it.status === "waiting") return { off: true, hint: "子セッションが確認待ち（ターミナルの claude attach で答える）", running: false };
+    if (it.status === "waiting") return { off: true, hint: S.cprompt && !S.cprompt.readonly ? "子セッションが確認待ち（上のカードで答える）" : "子セッションが確認待ち（ターミナルの claude attach で答える）", running: false };
     return { off: false, hint: it.status === "busy" ? "子セッションに直接送る（作業中なので子の側で順番待ちになる）" : "子セッションに直接送る（Enter）", running: false };
   }
   if (job) return { off: true, hint: "読むだけ（止まっている子セッション）", running };
-  if (running) return { off: false, hint: "次の指示（Enter でキューに追加）", running };
+  if (running) {
+    // 直接渡せるのは、待ちが無く・止めている最中でなく・モデルと effort が今のままのとき。それ以外は終わってから順に送る
+    const r = S.run;
+    const later = (r.queue || []).length || r.stopping || ($("#model").value || "") !== (r.want_model || "") || ($("#effort").value || "") !== (r.want_effort || "");
+    return { off: false, hint: later ? "追加の指示（Enter で送信・今の返答が終わってから送る）" : "追加の指示（Enter で送信・作業の合間に読み込まれる）", running, later };
+  }
   if (it && it.kind === "live" && it.status === "busy") return { off: true, hint: "作業中", running };
   return { off: false, hint: "", running };
 }
 
 const INPUT_HINT = "指示を入力（Enter で送信・Shift+Enter で改行）";
 function updateComposer() {
-  if (!S.sel) return;
+  if (!S.sel && !S.newChat) return;
   const c = composerState();
-  $("#input").placeholder = c.hint || INPUT_HINT;
+  $("#input").placeholder = S.newChat ? "最初の指示を入力（Enter で新しい会話を作る）" : c.hint || INPUT_HINT;
   $(".box").classList.toggle("disabled", c.off);
   $("#input").disabled = c.off;
   $("#btn-send").hidden = false;
-  $("#btn-send").dataset.tip = c.running ? "キューに追加（Enter）" : "送信（Enter）";
-  $("#btn-send").setAttribute("aria-label", c.running ? "キューに追加" : "送信");
+  $("#btn-send").setAttribute("aria-label", c.running ? (c.later ? "返答が終わってから送る" : "作業中に追加で送信") : "送信");
+  $("#btn-send").setAttribute("aria-label", c.running ? "追加で送信" : "送信");
   $("#btn-stop").hidden = !c.running;
   renderQueue();
   $("#btn-send").disabled = c.off || S.sending || !($("#input").value.trim() || attached().length);
@@ -1459,20 +1645,152 @@ function autosize() {
 let draftTimer = 0;
 function saveDraft() {
   clearTimeout(draftTimer);
-  draftTimer = setTimeout(() => {
-    if (!S.sel) return;
-    const v = $("#input").value;
-    if (v) S.drafts[S.sel] = v; else delete S.drafts[S.sel];
-    LS.set("drafts", S.drafts);
-  }, 300);
+  draftTimer = setTimeout(flushDraft, 300);
+}
+// 入力欄の文を今の会話の下書きとして残す。会話を移る直前にも呼ぶ（打ってすぐ Alt+↓ で移ると、300ms 待ちのぶんが消えていた）
+function flushDraft() {
+  clearTimeout(draftTimer);
+  draftTimer = 0;
+  const k = draftKey();
+  if (!k) return;
+  const v = $("#input").value;
+  if (v === (S.drafts[k] || "")) return;
+  if (v) S.drafts[k] = v; else delete S.drafts[k];
+  LS.set("drafts", S.drafts);
+}
+
+// 分担の指定（入力欄のボタン）。送る文の先頭に付けると、受けた claude が ade-split スキルで分担して進める
+const SPLIT_LABEL = { subagent: "サブエージェント", session: "セッション分割" };
+const SPLIT_MODELS = [["", "指定なし"], ["opus", "Opus"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
+const SPLIT_EFFORTS = [["", "指定なし"], ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max"]];
+const splitOptOf = (kind) => ({ model: "", effort: "", ...(S.splitOpts[kind] || {}) });
+function splitPrefix(kind) {
+  const o = splitOptOf(kind);
+  const want = [o.model && `モデルは ${o.model}`, o.effort && `effort は ${o.effort}`].filter(Boolean).join("、");
+  return `[分担: ${SPLIT_LABEL[kind]}] ade-split スキルを使い、次の依頼を${SPLIT_LABEL[kind]}で分担して進めて。${want ? `分担先の${want} にして。` : ""}\n\n`;
+}
+// 「サブ」「分割」ボタンの表示（モデル・effort を指定してあれば小さな点）
+function renderSplitBtns() {
+  document.querySelectorAll(".tg[data-split]").forEach((b) => {
+    const o = splitOptOf(b.dataset.split);
+    b.classList.toggle("has-opt", !!(o.model || o.effort));
+  });
+}
+// モデルと effort を選ぶパネル（横に2列）。選んでも閉じない。Esc か外を押すと閉じる。
+// kind は "main"（入力欄の下のモデル名ボタン。次に送る指示のモデル・effort）か、分担先の "subagent" / "session"
+let splitMenuKind = "";
+const panelOpt = (kind) => (kind === "main" ? { model: $("#model").value, effort: $("#effort").value } : splitOptOf(kind));
+const panelAnchor = (kind) => (kind === "main" ? $("#btn-model") : document.querySelector(`.tgd[data-split-more="${kind}"]`));
+function renderSplitMenu() {
+  const kind = splitMenuKind;
+  const o = panelOpt(kind);
+  const blank = kind === "main" ? "Default" : "指定なし";
+  const col = (title, key, list) => `<div class="sm-col"><div class="menu-head">${title}</div>${list.map(([v, l]) =>
+    `<button type="button" data-k="${key}" data-v="${v}"${o[key] === v ? " data-check" : ""}><span>${esc(v ? l : blank)}</span>${o[key] === v ? CHECK : ""}</button>`).join("")}</div>`;
+  const title = kind === "main" ? "モデルと effort" : `${SPLIT_LABEL[kind]}の分担先`;
+  $("#split-menu").innerHTML = `<div class="sm-title">${esc(title)}</div>${col("モデル", "model", SPLIT_MODELS)}${col("effort", "effort", SPLIT_EFFORTS)}`;
+}
+function closeSplitMenu() {
+  const m = $("#split-menu");
+  if (m.hidden) return;
+  m.hidden = true;
+  splitMenuKind = "";
+  document.querySelectorAll(".tgd[aria-expanded], #btn-model").forEach((b) => b.setAttribute("aria-expanded", "false"));
+}
+// 入力欄の下のモデル名ボタン。表に出すのはモデル名だけ（effort は押して開くパネルの中）
+function renderMainBtn() {
+  const b = $("#btn-model");
+  if (!b) return;
+  const m = $("#model");
+  b.innerHTML = `<span class="dd-label">${esc(m.options[m.selectedIndex]?.textContent || "")}</span>${CHEVRON}`;
+}
+function openSplitMenu(kind) {
+  const m = $("#split-menu");
+  const btn = panelAnchor(kind);
+  if (!m.hidden && splitMenuKind === kind) { closeSplitMenu(); return; }
+  closeMenu();
+  splitMenuKind = kind;
+  renderSplitMenu();
+  m.hidden = false;
+  document.querySelectorAll(".tgd, #btn-model").forEach((b) => b.setAttribute("aria-expanded", String(b === btn)));
+  const r = btn.getBoundingClientRect();
+  const mr = m.getBoundingClientRect();
+  m.style.left = Math.max(8, Math.min(r.left - 8, innerWidth - mr.width - 8)) + "px";
+  m.style.top = Math.max(8, r.top - 6 - mr.height) + "px";
+}
+// 図解の指定（入力欄の「図解」ボタン）。送る文の先頭に付けると、受けた claude が zukai スキルで図にする。
+// ブラウザは勝手に開かせず（--no-open）、ヘッダー右上の図解の一覧から開く
+const ZUKAI_PREFIX = "[図解] zukai スキルを使い、次の質問を動く図にして解説して。zukai.py には --no-open を付けて作る（図は claude-ade の右上の「図解」の一覧から開く）。\n\n";
+function setZukai(on) {
+  S.zukai = !!on;
+  $("#btn-zukai")?.setAttribute("aria-pressed", String(S.zukai));
+}
+// 図解の一覧（ヘッダー右上）。15秒ごとに取り直し、前に一覧を開いたあとに増えた図に印を付ける
+const ZK = { items: [], seen: LS.get("zukaiSeen", 0), shown: 0 };
+const zkNew = (it) => it.mtime > ZK.seen;
+async function loadZukai() {
+  try {
+    const r = await api("/api/zukai");
+    ZK.items = r.items || [];
+  } catch { return; }
+  const top = ZK.items[0]?.mtime || 0;
+  if (!ZK.seen) { ZK.seen = top || 1; LS.set("zukaiSeen", ZK.seen); }   // 初めて使うときは今ある図を新着にしない
+  const n = ZK.items.filter(zkNew).length;
+  const badge = $("#zk-btn .zk-badge");
+  if (badge) { badge.hidden = !n; badge.textContent = n > 9 ? "9+" : String(n); }
+  if (!$("#zk-menu").hidden) renderZukaiMenu();
+}
+function zkWhen(ms) {
+  const d = new Date(ms);
+  const hm = `${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return d.toDateString() === new Date().toDateString() ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+}
+function renderZukaiMenu() {
+  const m = $("#zk-menu");
+  const rows = ZK.items.map((it) => `<button type="button" data-zk="${esc(it.name)}"><span class="${it.mtime > ZK.shown ? "zk-new" : "zk-old"}"></span>` +
+    `<span class="zk-t">${esc(it.title)}</span><span class="zk-d">${zkWhen(it.mtime)}</span></button>`).join("");
+  m.innerHTML = `<div class="zk-head">図解（新しい順）</div>${rows || '<div class="zk-empty">まだ図解は無い。入力欄の「図解」を押して質問を送ると増える</div>'}`;
+}
+function closeZukaiMenu() {
+  const m = $("#zk-menu");
+  if (m.hidden) return;
+  m.hidden = true;
+  $("#zk-btn").setAttribute("aria-expanded", "false");
+}
+function openZukaiMenu() {
+  const m = $("#zk-menu");
+  if (!m.hidden) { closeZukaiMenu(); return; }
+  closeMenu();
+  closeSplitMenu();
+  ZK.shown = ZK.seen;   // 開いているあいだは、前に見たあとの新着に点を残す
+  renderZukaiMenu();
+  m.hidden = false;
+  const btn = $("#zk-btn");
+  btn.setAttribute("aria-expanded", "true");
+  const r = btn.getBoundingClientRect();
+  const mr = m.getBoundingClientRect();
+  m.style.left = Math.max(8, Math.min(r.right - mr.width, innerWidth - mr.width - 8)) + "px";
+  m.style.top = (r.bottom + 6) + "px";
+  const top = ZK.items[0]?.mtime || 0;   // 一覧を開いたら見たことにする
+  if (top > ZK.seen) { ZK.seen = top; LS.set("zukaiSeen", top); }
+  $("#zk-btn .zk-badge").hidden = true;
+  loadZukai();
+}
+
+function setSplit(kind) {
+  S.split = SPLIT_LABEL[kind] ? kind : "";
+  document.querySelectorAll(".tg[data-split]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.split === S.split)));
 }
 
 async function send() {
-  const text = $("#input").value.trim();
-  const imgs = attached();
-  if ((!text && !imgs.length) || !S.sel || S.sending) return;
+  const raw = $("#input").value;
+  const text = raw.trim();
+  const imgs = attached().slice();   // 写しを取る（待つあいだに貼った画像は同じ配列に足されるので、送った分と見分ける）
+  const sid = S.sel;
+  if ((!text && !imgs.length) || (!S.sel && !S.newChat) || S.sending) return;
   const c = composerState();
   if (c.off) return;
+  if (S.newChat) return sendNew(text, imgs);
   const side = text.match(/^\/btw(?:\s+([\s\S]+))?$/i);   // /btw 質問: 会話に残さず、中身だけで答える脇道の質問
   if (side) {
     const q = (side[1] || "").trim();
@@ -1487,19 +1805,28 @@ async function send() {
   }
   S.sending = true;
   updateComposer();
+  const split = text ? S.split : "";
+  const zukai = !!(text && S.zukai);
+  const body = (zukai ? ZUKAI_PREFIX : "") + (split ? splitPrefix(split) : "") + text;
   try {
-    const r = await api("/api/send", { sid: S.sel, text, model: $("#model").value, effort: $("#effort").value,
+    const r = await api("/api/send", { sid, text: body, model: $("#model").value, effort: $("#effort").value,
                                        images: imgs.map(({ media_type, data }) => ({ media_type, data })) });
-    $("#input").value = "";
-    delete S.attachBy[S.sel];
-    renderAttach();
-    delete S.drafts[S.sel];
+    // 送った分だけを入力欄・下書き・画像から外す。返事を待つあいだに続けて打った文や貼った画像、
+    // 別の会話へ移っていたらその会話の入力欄には触らない（子セッションへの送信などは数秒かかる）
+    const rest = (v) => (v || "").startsWith(raw) ? v.slice(raw.length).replace(/^\s+/, "") : v || "";
+    const left = (S.attachBy[sid] || []).filter((a) => !imgs.includes(a));
+    if (left.length) S.attachBy[sid] = left; else delete S.attachBy[sid];
+    const here = S.sel === sid;
+    if (here) { $("#input").value = rest($("#input").value); clearTimeout(draftTimer); renderAttach(); autosize(); }
+    const d = here ? $("#input").value : rest(S.drafts[sid]);
+    if (d) S.drafts[sid] = d; else delete S.drafts[sid];
     LS.set("drafts", S.drafts);
-    autosize();
-    if (r.queued) { if (S.run) S.run.queue = r.queue; renderQueue(); }
+    if (split && S.split === split) setSplit("");   // 分担の指定はその1回だけ
+    if (zukai) setZukai(false);   // 図解の指定もその1回だけ
+    if (r.queued) { if (here && S.run) S.run.queue = r.queue; if (here) renderQueue(); }
     else if (r.mode === "fork") toast("分岐した新しい会話として送った");
     else if (r.mode === "attach") toast("子セッションに直接送った");
-    else { S.optimistic = { text, images: imgs.map((i) => i.url), at: Date.now() }; renderLive(); toBottom(); }
+    else if (here) { S.optimistic.push({ text: body, images: imgs.map((i) => i.url), at: Date.now(), inject: r.mode === "inject" }); renderLive(); toBottom(); }
   } catch (e) {
     toast(e.message);
   } finally {
@@ -1508,33 +1835,243 @@ async function send() {
   }
 }
 
-// /btw の答えは会話に出さず、ダイアログに出す。返答中でもキューには積まず、すぐ聞く
-let btwSeq = 0;
+// /btw は会話に出さず、ウィンドウの中で脇道の相手とやりとりする。相手はサーバーに常駐していて、続けて質問できる。
+// 答えは流れて出る（サーバーの GET /api/btw を version が進むまで待つ形で読む）。閉じると相手も終わる。
+// 2回目以降の質問には、前の質問のあと会話に増えた発言をサーバーが足して渡す。相手が終わっていたら（10分使わなかった・
+// サーバーの再起動など）、ここまでのやりとりを渡して新しい相手を立て、そのまま答えさせる。返答中でもキューには積まず、すぐ聞く
+const BTW = { id: "", sid: "", name: "", seq: 0, v: -1, msgs: [], partial: "", state: "idle", error: "", warn: "", shown: 0,
+  stick: false, pending: null, lastIn: false, autoAt: 0 };
+function btwSendState() {
+  $("#btw-send").disabled = !BTW.sid || BTW.state === "running" || !$("#btw-input").value.trim();
+}
+function btwRender() {
+  const th = $("#btw-thread");
+  const near = th.scrollHeight - th.scrollTop - th.clientHeight < 40;
+  let live = $("#btw-live");
+  while (BTW.shown < BTW.msgs.length) {          // 確定した発言は1回だけ作る（選択やスクロールを壊さない）
+    const m = BTW.msgs[BTW.shown++];
+    const el = document.createElement("div");
+    if (m.role === "user") { el.className = "btw-u"; el.textContent = m.text; }
+    else { el.className = "btw-a md"; el.innerHTML = md(m.text); }
+    th.insertBefore(el, live);
+  }
+  live.className = "btw-live";
+  if (BTW.state === "error") { live.classList.add("err"); live.textContent = BTW.error; }
+  else if (BTW.state === "running") {
+    if (BTW.warn) { live.classList.add("err"); live.textContent = BTW.warn; }
+    else if (BTW.partial) { live.classList.add("md"); live.innerHTML = md(BTW.partial); }
+    else { live.classList.add("wait"); live.textContent = "考え中…"; }
+  } else live.textContent = "";
+  live.hidden = BTW.state === "idle";
+  const lastA = [...BTW.msgs].reverse().find((m) => m.role === "assistant");
+  $("#btw-copy").hidden = !lastA;
+  btwSendState();
+  // 下にいるときだけ追いかける。上に戻って前の答えを読んでいる間は動かさない（質問を送った直後の1回だけは下へ）
+  if (near || BTW.stick) th.scrollTop = th.scrollHeight;
+  BTW.stick = false;
+}
+function btwReset(sid) {
+  BTW.id = ""; BTW.v = -1; BTW.msgs = []; BTW.partial = ""; BTW.state = "idle"; BTW.error = ""; BTW.warn = ""; BTW.shown = 0;
+  BTW.pending = null;
+  BTW.sid = sid;
+  BTW.name = $("#h-title").textContent || "この会話";
+  $("#btw-note").textContent = `「${BTW.name}」の会話の中身だけで答える（聞くたびに新しい発言も渡す）。会話には残らず、閉じると終わる`;
+  $("#btw-thread").innerHTML = '<div id="btw-live" class="btw-live" hidden></div>';
+  $("#btw-input").value = "";
+}
+function btwSize() {
+  const t = $("#btw-input");
+  t.style.height = "auto";
+  t.style.height = Math.min(t.scrollHeight, 120) + "px";
+}
+// ウィンドウの位置と大きさ。開くたびに前回の場所へ置き、画面からはみ出さないよう寄せる。
+// whole が真なら全体を画面に収める（開くとき・画面の大きさが変わったとき）。偽なら見出しが見えていればよい（ドラッグ中）
+const BTW_MIN_W = 340, BTW_MIN_H = 340;
+function btwClamp(x, y, w, h, whole) {
+  const vw = window.innerWidth, vh = window.innerHeight;
+  w = Math.max(BTW_MIN_W, Math.min(w, vw - 16));
+  h = Math.max(BTW_MIN_H, Math.min(h, vh - 16));
+  if (whole) {
+    x = Math.max(8, Math.min(x, vw - w - 8));
+    y = Math.max(8, Math.min(y, vh - h - 8));
+  } else {
+    x = Math.max(80 - w, Math.min(x, vw - 80));      // 横は80pxぶん見えていれば動かせる
+    y = Math.max(0, Math.min(y, vh - 52));           // 見出し（上から約50px）は必ず画面の中
+  }
+  return { x, y, w, h };
+}
+function btwApply(p) {
+  BTW.autoAt = Date.now();                         // こちらで変えた大きさは覚えない（ResizeObserver が拾わないように）
+  Object.assign($("#dlg-btw .modal-card").style, { left: p.x + "px", top: p.y + "px", width: p.w + "px", height: p.h + "px" });
+}
+function btwPlace() {
+  const sv = LS.get("btwWin", null);
+  const w0 = (sv && sv.w) || 460, h0 = (sv && sv.h) || 560;
+  btwApply(btwClamp(sv ? sv.x : window.innerWidth - w0 - 24, sv ? sv.y : (window.innerHeight - h0) / 2, w0, h0, true));
+}
+function btwSaveWin() {
+  const c = $("#dlg-btw .modal-card");
+  if ($("#dlg-btw").hidden || !c.offsetWidth) return;
+  const r = c.getBoundingClientRect();
+  LS.set("btwWin", { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) });
+}
+function btwWinInit() {
+  const dlg = $("#dlg-btw"), c = $(".modal-card", dlg), head = $(".modal-head", dlg);
+  head.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.target.closest("button")) return;
+    const r = c.getBoundingClientRect(), dx = e.clientX - r.left, dy = e.clientY - r.top;
+    head.setPointerCapture(e.pointerId);
+    dlg.classList.add("dragging");
+    const move = (ev) => {
+      const p = btwClamp(ev.clientX - dx, ev.clientY - dy, r.width, r.height, false);
+      c.style.left = p.x + "px";
+      c.style.top = p.y + "px";
+    };
+    const up = () => {
+      head.removeEventListener("pointermove", move);
+      head.removeEventListener("pointerup", up);
+      head.removeEventListener("pointercancel", up);
+      dlg.classList.remove("dragging");
+      btwSaveWin();
+    };
+    head.addEventListener("pointermove", move);
+    head.addEventListener("pointerup", up);
+    head.addEventListener("pointercancel", up);
+    e.preventDefault();
+  });
+  // 右下をつかんで変えた大きさを覚える。画面が狭くなって縮めたとき・開いたときに当てた大きさは覚えない
+  let t = 0;
+  new ResizeObserver(() => {
+    clearTimeout(t);
+    if (Date.now() - BTW.autoAt < 400) return;
+    t = setTimeout(btwSaveWin, 200);
+  }).observe(c);
+  window.addEventListener("resize", () => {
+    if (dlg.hidden) return;
+    const r = c.getBoundingClientRect();
+    btwApply(btwClamp(r.left, r.top, r.width, r.height, true));
+  });
+  // Esc で閉じるのは、最後に押したのがウィンドウの中のとき（文字を選んだあとなどフォーカスが body に落ちても効く）
+  document.addEventListener("pointerdown", (e) => { BTW.lastIn = !dlg.hidden && c.contains(e.target); }, true);
+  $("#btw-thread").addEventListener("click", (e) => {
+    const cp = e.target.closest(".copy");
+    if (cp) copy(cp.parentElement.querySelector("code").textContent, "コード");
+  });
+  // ページを閉じる・読み込み直すときは相手も終わらせる（残すと10分常駐する）
+  window.addEventListener("pagehide", () => {
+    if (!BTW.id) return;
+    fetch("/api/btw/close", { method: "POST", keepalive: true, headers: { "Content-Type": "application/json", "X-ADE": "1" },
+      body: JSON.stringify({ id: BTW.id }) }).catch(() => {});
+  });
+}
+function btwEscTarget() {
+  if ($("#dlg-btw").hidden) return false;
+  const a = document.activeElement;
+  return $("#dlg-btw").contains(a) || ((!a || a === document.body) && BTW.lastIn);
+}
+function btwDrop(id) { if (id) api("/api/btw/close", { id }).catch(() => {}); }
 async function askBtw(sid, q, shown) {
-  const seq = ++btwSeq;
-  const a = $("#btw-a");
-  $("#btw-q").textContent = shown || q;
-  a.textContent = "考え中…";
-  a.classList.add("wait");
-  $("#btw-copy").hidden = true;
-  $("#dlg-btw")._answer = "";
+  // 同じ会話について開いているウィンドウがあれば、その続きとして聞く（前のやりとりを消さない）
+  if (!$("#dlg-btw").hidden && BTW.sid === sid && BTW.msgs.length) {
+    if (BTW.state === "running") { BTW.pending = { q, shown }; toast("今の答えが終わったら続けて聞く"); return; }
+    $("#btw-input").focus();
+    btwFollow(q, shown);
+    return;
+  }
+  btwDrop(BTW.id);                                // 別の会話のときは、開いたままの前の相手を終わらせる
+  const seq = ++BTW.seq;
+  btwReset(sid);
+  BTW.msgs = [{ role: "user", text: shown || q }];
+  BTW.state = "running";
+  btwPlace();
   $("#dlg-btw").hidden = false;
+  btwSize();                                      // 見えてから測る（隠れたままだと高さが 0 になる）
+  $("#btw-input").focus();
+  btwRender();
   try {
-    const r = await api("/api/btw", { sid, text: q });
-    if (seq !== btwSeq) return;
-    a.classList.remove("wait");
-    a.innerHTML = md(r.answer);
-    $("#dlg-btw")._answer = r.answer;
-    $("#btw-copy").hidden = false;
+    const r = await api("/api/btw", { sid, text: q, shown: shown || q });
+    if (seq !== BTW.seq) { btwDrop(r.id); return; }   // 待っている間に閉じた
+    BTW.id = r.id;
+    btwPoll(seq);
   } catch (e) {
-    if (seq !== btwSeq) return;
-    a.classList.remove("wait");
-    a.textContent = e.message;
+    if (seq !== BTW.seq) return;
+    BTW.state = "error"; BTW.error = e.message;
+    btwRender();
+  }
+}
+// 続けて聞く。q を渡さなければ入力欄の文を送る。shown は画面に出す文（選択部分の質問など、渡す文と違うとき）
+async function btwFollow(q, shown) {
+  const inp = $("#btw-input");
+  const fromInput = typeof q !== "string";
+  const text = fromInput ? inp.value.trim() : q;
+  if (!text || !BTW.sid || BTW.state === "running") return;
+  const seq = BTW.seq;
+  const hist = BTW.msgs.slice();                  // 相手が終わっていたときに引き継ぐ、ここまでのやりとり
+  if (fromInput) { inp.value = ""; btwSize(); }
+  BTW.msgs = [...BTW.msgs, { role: "user", text: shown || text }];
+  BTW.state = "running"; BTW.partial = ""; BTW.error = ""; BTW.warn = ""; BTW.stick = true;
+  btwRender();
+  if ($("#dlg-btw").contains(document.activeElement) || document.activeElement === document.body) inp.focus();  // 送るボタンを押すと無効になってフォーカスが外れるので戻す
+  try {
+    let r = null;
+    if (BTW.id) {
+      try { r = await api("/api/btw", { id: BTW.id, text, shown: shown || text }); }
+      catch (e) { if (e.status !== 410) throw e; BTW.id = ""; }
+    }
+    if (!r) r = await api("/api/btw", { sid: BTW.sid, text, shown: shown || text, history: hist });
+    if (seq !== BTW.seq) { if (r.id !== BTW.id) btwDrop(r.id); return; }
+    BTW.id = r.id;
+    btwPoll(seq);
+  } catch (e) {
+    if (seq !== BTW.seq) return;
+    // 送れなかった質問はスレッドから外して入力欄に戻す（打ち直さなくてよいように）
+    BTW.msgs = BTW.msgs.slice(0, -1);
+    if (BTW.shown > BTW.msgs.length) { BTW.shown = BTW.msgs.length; $("#btw-live").previousElementSibling?.remove(); }
+    if (fromInput && !inp.value.trim()) { inp.value = text; btwSize(); }
+    BTW.state = "error"; BTW.error = e.message;
+    btwRender();
+  }
+}
+async function btwPoll(seq) {
+  let fails = 0;
+  while (seq === BTW.seq && BTW.id) {
+    let b;
+    try {
+      const r = await fetch(`/api/btw?id=${BTW.id}&v=${BTW.v}`);
+      if (!r.ok) throw new Error(r.status === 403 ? "合言葉が切れた。claude-ade で開き直して" : "");
+      b = await r.json();
+    } catch (e) {
+      if (seq !== BTW.seq) return;
+      if (++fails >= 5 && !BTW.warn) { BTW.warn = e.message || "サーバーにつながらない。つながったら続きを出す"; btwRender(); }
+      await new Promise((ok) => setTimeout(ok, fails < 5 ? 1000 : 3000));
+      continue;
+    }
+    if (seq !== BTW.seq) return;
+    fails = 0;
+    BTW.warn = "";
+    if (b.gone) {
+      BTW.id = "";
+      if (BTW.state === "running") {
+        BTW.state = "error"; BTW.error = "脇道の相手が途中で終わった。続けて聞けば、ここまでのやりとりを渡して新しい相手が答える";
+      }
+      btwRender();
+      return;
+    }
+    BTW.v = b.version; BTW.msgs = b.msgs; BTW.partial = b.partial; BTW.state = b.state; BTW.error = b.error;
+    btwRender();
+    if (b.state !== "running") {
+      if ($("#dlg-btw").contains(document.activeElement)) $("#btw-input").focus();
+      if (BTW.pending) { const p = BTW.pending; BTW.pending = null; btwFollow(p.q, p.shown); }
+      return;
+    }
   }
 }
 function closeBtw() {
-  btwSeq++;
+  BTW.seq++;
+  btwDrop(BTW.id);
+  BTW.id = ""; BTW.sid = ""; BTW.pending = null;
   $("#dlg-btw").hidden = true;
+  S.btwClosedAt = Date.now();                     // 閉じた Esc の続けての Esc で、本体の返答を止めないように
   if (!$("#input").disabled) $("#input").focus();
 }
 
@@ -1550,7 +2087,8 @@ function askHide() {
   askText = "";
 }
 function askShow() {
-  if (!S.sel || jobOf(S.sel)) return;
+  // サブエージェントの会話（親の ID~agentId）は /btw の相手を立てられない（会話 ID でないので断られる）ので出さない
+  if (!S.sel || S.sel.includes("~") || jobOf(S.sel)) return;
   const sel = window.getSelection();
   if (!sel || sel.isCollapsed || !sel.rangeCount) return;
   const r = sel.getRangeAt(0);
@@ -1588,6 +2126,17 @@ async function stop() {
   try { await api("/api/stop", { sid: S.sel }); } catch (e) { toast(e.message); }
 }
 
+// 入力欄の Esc: 返答を中断する。待ちの指示があれば、止まったあとにそのまま続けて読み込ませる
+async function escStop() {
+  const r = S.run;
+  if (!S.sel || !r || r.state !== "running") return;
+  try {
+    const res = await api("/api/stop", { sid: S.sel, next: true });
+    if (res.resume) toast("中断して、待ちの指示を読み込ませる");
+    else if (res.injected) toast("中断した。直前に直接渡した指示は claude に届いているので、続けて読まれることがある");
+  } catch (e) { if (e.status !== 409) toast(e.message); }   // 409 は止める直前に返答が終わっただけ
+}
+
 // ---------------------------------------------------------------- 選ぶ・つなぐ
 
 function connect() {
@@ -1598,6 +2147,14 @@ function connect() {
   es.addEventListener("open", () => { S.esFails = 0; });
   es.addEventListener("sessions", (ev) => {
     S.data = JSON.parse(ev.data);
+    // サーバーが落ちて立ち上げ直したなどで、返答中のはずの返答がサーバーに無い。返答中の表示（経過の秒数・止めるボタン）を消す。
+    // 本当に返答中なら同じ流れの直後に run が届いて戻る（runs は毎回その時点の状態で作られる）
+    const r = S.run;
+    if (r && r.state === "running" && !Object.values(S.data.runs || {}).some((x) => x.state === "running" && (x.sid === r.sid || x.sid === S.sel))) {
+      S.run = null;
+      S.optimistic = [];
+      renderQueue(); renderLive(); renderLog();
+    }
     renderList();
     renderHead();
     updateComposer();
@@ -1608,14 +2165,33 @@ function connect() {
     Object.assign(S.meta, d.meta || {});
     if (!d.entries.length) return;
     S.entries.push(...d.entries);
-    if (S.entries.length > 1200) { S.entries = S.entries.slice(-1000); S.truncated = true; }
+    if (S.entries.length > 1200) {
+      S.entries = S.entries.slice(-1000);
+      S.truncated = true;
+      // 省いた発言の変換結果は捨てる（長く開いたままの会話で増え続けないように）
+      const ids = new Set(S.entries.map((e) => e.id));
+      for (const k of mdCache.keys()) if (!ids.has(k)) mdCache.delete(k);
+    }
     if (S.pending && d.entries.some((e) => e.k === "say" && e.text.trim().startsWith(S.pending.text.trim().slice(0, 30)))) S.pending = null;
-    if (S.optimistic && d.entries.some((e) => e.k === "user" && e.text.trim() === S.optimistic.text.trim() && (e.images || 0) === (S.optimistic.images || []).length)) S.optimistic = null;
+    // 会話ファイルに載った発言の仮表示を、1件ずつ対応させて消す（同じ文を2回送ったときに両方消さない）
+    for (const e of d.entries) {
+      if (e.k !== "user") continue;
+      const i = S.optimistic.findIndex((o) => e.text.trim() === o.text.trim() && (e.images || 0) === (o.images || []).length);
+      if (i >= 0) S.optimistic.splice(i, 1);
+    }
     renderLog();
     renderLive();
     renderHead();
   });
   es.addEventListener("run", (ev) => onRun(JSON.parse(ev.data)));
+  es.addEventListener("cprompt", (ev) => {           // 確認待ちの子セッションが聞いていること
+    if (S.es !== es) return;                          // 切り替えた前の会話の分
+    const next = JSON.parse(ev.data).prompt || null;
+    if ((S.cprompt && S.cprompt.id) === (next && next.id)) return;
+    S.cprompt = next;
+    renderLive();
+    updateComposer();
+  });
   es.addEventListener("reset", () => select(S.sel, true));
   es.onerror = () => {
     es.close();
@@ -1626,6 +2202,18 @@ function connect() {
   };
 }
 
+// 返答の途中の文を、会話ファイルに載るまで下に残す。サーバーは会話ファイルの追記を返答の状態より先に流すので、
+// もう今のターンに載っていれば残さない（残すと同じ文が4秒ほど2つ並ぶ）
+function keepPending(text) {
+  const head = text.trim().slice(0, 30);
+  for (let i = S.entries.length - 1; i >= 0; i--) {
+    const e = S.entries[i];
+    if (e.k === "user") break;
+    if (e.k === "say" && e.text.trim().startsWith(head)) return;
+  }
+  S.pending = { text, at: Date.now() };
+}
+
 function onRun(r) {
   if (r.forked_to && r.key === S.sel && r.forked_to !== S.sel && r.state === "running") {
     toast("分岐した新しい会話に移った");
@@ -1634,28 +2222,30 @@ function onRun(r) {
   }
   if (r.sid !== S.sel && r.key !== S.sel) return;
   const prev = S.run;
-  if (prev && prev.partial && !r.partial && r.state === "running") S.pending = { text: prev.partial, at: Date.now() };
-  if (prev && prev.partial && r.state !== "running") S.pending = { text: prev.partial, at: Date.now() };
+  if (prev && prev.partial && (!r.partial || r.state !== "running")) keepPending(prev.partial);
   const stateChanged = !prev || prev.state !== r.state;
   S.run = r;
-  if (r.state !== "running") S.optimistic = null;
-  renderQueue();
-  renderLive();
-  if (stateChanged) { renderLog(); renderHead(); updateComposer(); }
+  if (r.state !== "running") S.optimistic = [];
+  if (stateChanged) { renderQueue(); renderLive(); renderLog(); renderHead(); updateComposer(); return; }
+  // 流れている途中の更新は1コマに1回だけ描く（届くたびに全文を描き直すと重い）
+  if (!S.liveRaf) S.liveRaf = requestAnimationFrame(() => { S.liveRaf = 0; renderQueue(); renderLive(); updateComposer(); });
 }
 
 async function select(sid, keepState) {
   if (!sid) return;
+  if (draftTimer) flushDraft();       // 打ちかけの下書きを、移る前の会話に残す
   askHide();
+  endNewChat();
   if (S.sel !== sid || !keepState) {
     S.open.clear();
     S.pending = null;
-    S.optimistic = null;
+    S.optimistic = [];
     mdCache.clear();
   }
   S.sel = sid;
   LS.set("sel", sid);
-  S.entries = []; S.offset = 0; S.meta = {}; S.truncated = false; S.run = null;
+  if (S.es) { S.es.close(); S.es = null; }        // 読み込みを待つあいだに前の会話のイベント（確認カードなど）が混ざらないように
+  S.entries = []; S.offset = 0; S.meta = {}; S.truncated = false; S.run = null; S.cprompt = null;
   $("#empty").hidden = true;
   $("#chat").hidden = false;
   $("#log").innerHTML = "";
@@ -1682,7 +2272,7 @@ async function select(sid, keepState) {
   renderLive();
   updateComposer();
   connect();
-  if (!$("#input").disabled) $("#input").focus();
+  if (!$("#input").disabled && !$("#dlg-btw").contains(document.activeElement)) $("#input").focus();
 }
 
 function move(delta) {
@@ -1712,6 +2302,7 @@ async function endRename(save) {
   t.hidden = false;
   if (!save) return;
   const name = inp.value.trim();
+  if (name && name === t.textContent) return;   // 変えていなければ何もしない
   try {
     await api("/api/rename", { sid: S.sel, name });
     t.textContent = name || t.textContent;
@@ -1778,13 +2369,13 @@ function enhanceSelect(sel) {
   const btn = document.createElement("button");
   btn.type = "button";
   btn.className = "dd";
-  if (sel.dataset.tip) btn.dataset.tip = sel.dataset.tip;
   btn.setAttribute("aria-haspopup", "menu");
   sel.hidden = true;
   sel.after(btn);
   const sync = () => {
     const o = sel.options[sel.selectedIndex];
     btn.innerHTML = `<span class="dd-label">${esc(o ? o.textContent : "")}</span>${CHEVRON}`;
+    if (sel._onSync) sel._onSync();
   };
   const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
   Object.defineProperty(sel, "value", { configurable: true, get() { return desc.get.call(this); }, set(v) { desc.set.call(this, v); sync(); } });
@@ -1817,52 +2408,127 @@ function closeMenu() {
 
 // ---------------------------------------------------------------- 新しい会話
 
-let folderList = [];
-let folderTouched = false;   // 欄に打ち込んだあとだけ候補を絞る（最初と候補を選んだ直後は全部出す）
-async function openNew() {
-  const dlg = $("#dlg-new");
-  dlg.hidden = false;
-  folderTouched = false;
-  $("#n-folder").value = "~/project";
-  $("#n-name").value = "";
-  $("#n-text").value = "";
-  $("#n-model").value = S.defModel || "";
-  $("#n-effort").value = S.defEffort || "";
-  renderFolders();
-  $("#n-text").focus();
+// 「＋」は会話画面を開く（ダイアログは使わない）。まだ sid が無い下書きの状態で、入力欄から送ると新しい会話ができる。
+// 作業フォルダは画面の中で選ぶ（パスを打つと下のフォルダが絞られ、押すと中へ入れる。よく使うフォルダも押せる）
+const NEW = { full: "", ok: false, base: "", parent: "", seq: 0, timer: 0, cands: [] };
+const FOLDER_SVG = '<svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M2.5 6.5a1.5 1.5 0 0 1 1.5-1.5h3.2l1.6 1.8H16a1.5 1.5 0 0 1 1.5 1.5v6.2A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>';
+const joinPath = (base, name) => (base === "/" ? "" : base) + "/" + name;
+
+function endNewChat() {
+  if (!S.newChat) return;
+  S.newChat = false;
+  clearTimeout(NEW.timer);
+  $("#newbox").hidden = true;
+  $("#scroller").hidden = false;
+}
+async function startNewChat(folder = "") {
+  if (typeof folder !== "string") folder = "";   // ボタンの click イベントが渡ってきたとき
+  if (S.newChat) { if (folder) setNewPath(short(folder)); $("#input").focus(); return; }
+  if (draftTimer) flushDraft();       // 打ちかけの下書きを、移る前の会話に残す
+  askHide();
+  S.open.clear(); S.pending = null; S.optimistic = [];
+  mdCache.clear();
+  if (S.es) { S.es.close(); S.es = null; }
+  S.sel = "";
+  LS.set("sel", "");
+  S.entries = []; S.offset = 0; S.meta = {}; S.truncated = false; S.run = null; S.cprompt = null;
+  S.newChat = true;
+  $("#empty").hidden = true;
+  $("#chat").hidden = false;
+  $("#pin").hidden = true;
+  $("#to-bottom").hidden = true;
+  $("#scroller").hidden = true;
+  $("#newbox").hidden = false;
+  $("#log").innerHTML = "";
+  $("#live").innerHTML = "";
+  $("#h-title").textContent = "新しい会話";
+  $("#h-dot").className = `dot ${dotClass(false, false)}`;
+  ["#model", "#effort"].forEach((id) => { const el = $(id); el.value = id === "#model" ? S.defModel || "" : S.defEffort || ""; el.dispatchEvent(new Event("change", { bubbles: true })); });
+  $("#nb-name").value = "";
+  $("#input").value = S.drafts.new || "";
+  autosize();
+  renderAttach();
+  renderList();
+  connect();
+  updateComposer();
+  $("#input").focus();
+  NEW.ok = false;
+  const last = folder || LS.get("lastFolder", "");   // 指定が無ければ、前回の会話を作ったフォルダから始める
+  setNewPath(short(folder || NEW.full || last) || "~/project");
   try {
     const r = await api("/api/folders");
     S.home = r.home || S.home;
-    folderList = r.folders || [];
-    if (!folderTouched && r.default) $("#n-folder").value = short(r.default);
-    renderFolders();
-  } catch (e) { toast(e.message); }
+    NEW.cands = r.folders || [];
+    if (!NEW.full && !last && r.default) setNewPath(short(r.default));
+    renderNewCands();
+  } catch { /* 候補が無くてもパスは打てる */ }
 }
-function renderFolders() {
-  const cur = $("#n-folder").value.trim();
-  const v = folderTouched ? cur.toLowerCase() : "";
-  const list = folderList.map(short).filter((f) => !v || f.toLowerCase().includes(v.replace(/^~\/?/, "")) || f.toLowerCase().startsWith(v)).slice(0, 40);
-  $("#n-folders").innerHTML = list.map((f) => `<button type="button" class="${f === cur ? "sel" : ""}" data-folder="${esc(f)}">${esc(f)}</button>`).join("")
-    || `<div class="list-empty">候補なし</div>`;
+// 欄を書き換えてフォルダの中身を取り直す（欄を打ったときは input イベントから newLs を直接呼ぶ）
+function setNewPath(v) {
+  $("#nb-path").value = v;
+  newLs(v);
 }
-function closeNew() { $("#dlg-new").hidden = true; }
-async function goNew() {
-  const text = $("#n-text").value.trim();
-  if (!text) { $("#n-text").focus(); toast("最初の指示を書いて"); return; }
-  let cwd = $("#n-folder").value.trim() || "~/project";
-  if (cwd.startsWith("~")) cwd = S.home + cwd.slice(1);
-  $("#n-go").disabled = true;
+async function newLs(raw) {
+  const seq = ++NEW.seq;
+  let r;
+  try { r = await api(`/api/ls?path=${encodeURIComponent(raw)}`); } catch {
+    if (seq !== NEW.seq || !S.newChat) return;
+    // 中身が読めないとき（古いサーバーなど）は何も出さない。打ったパスはそのまま使える
+    NEW.ok = true; NEW.full = raw.trim().replace(/^~/, S.home || "~"); NEW.parent = ""; NEW.base = "";
+    $("#nb-path").parentElement.classList.remove("bad");
+    $("#nb-up").disabled = true;
+    $("#nb-h2").textContent = "";
+    $("#nb-dirs").innerHTML = "";
+    $(".nb-cols").classList.add("solo");   // 右の列が空になるので、左の1列だけにする
+    renderNewCands();
+    return;
+  }
+  if (seq !== NEW.seq || !S.newChat) return;
+  $(".nb-cols").classList.remove("solo");
+  NEW.ok = !!r.ok; NEW.base = r.base; NEW.parent = r.parent;
+  if (r.ok) NEW.full = r.path;
+  $("#nb-up").disabled = !r.parent;
+  $("#nb-path").parentElement.classList.toggle("bad", !r.ok && !r.dirs.length);   // 打っている途中（候補がある）は赤くしない
+  $("#nb-h2").textContent = r.base === "/" ? "/" : r.base.split("/").pop();
+  $("#nb-dirs").innerHTML = r.dirs.map((d) => `<button type="button" class="nb-d" role="option" data-d="${esc(d)}">${FOLDER_SVG}<span>${esc(d)}</span></button>`).join("");
+  renderNewCands();
+}
+function renderNewCands() {
+  const cur = NEW.ok ? NEW.full : "";
+  $("#nb-cands").innerHTML = NEW.cands.map((f) => {
+    const i = f.lastIndexOf("/");
+    const name = f === S.home ? "~" : f.slice(i + 1) || "/";
+    return `<button type="button" class="${f === cur ? "sel" : ""}" data-folder="${esc(f)}"><span class="nb-n">${esc(name)}</span><span class="nb-p">${esc(short(f.slice(0, i)) || "/")}</span></button>`;
+  }).join("");
+}
+async function sendNew(text, imgs) {
+  if (!text) { toast("最初の指示を書いて"); return; }
+  clearTimeout(NEW.timer);
+  await newLs($("#nb-path").value);          // 打った直後でも、送る時点の欄で確かめる
+  if (!NEW.ok) { toast("このフォルダは無い"); $("#nb-path").focus(); return; }
+  const split = S.split, zukai = S.zukai;
+  const body = (zukai ? ZUKAI_PREFIX : "") + (split ? splitPrefix(split) : "") + text;
+  S.sending = true;
+  updateComposer();
   try {
-    const r = await api("/api/new", { cwd, text, name: $("#n-name").value.trim(), model: $("#n-model").value, effort: $("#n-effort").value });
-    closeNew();
-    S.optimistic = { text, at: Date.now() };
+    const r = await api("/api/new", { cwd: NEW.full, text: body, name: $("#nb-name").value.trim(), model: $("#model").value, effort: $("#effort").value,
+                                      images: imgs.map(({ media_type, data }) => ({ media_type, data })) });
+    if (typeof todoLinkCreated === "function") todoLinkCreated(r.sid, body);   // Todo から始めた会話なら、その項目に紐づける（todolink.js）
+    LS.set("lastFolder", NEW.full);
+    delete S.drafts.new;
+    LS.set("drafts", S.drafts);
+    delete S.attachBy.new;
+    $("#input").value = "";
+    if (split) setSplit("");
+    if (zukai) setZukai(false);
     await select(r.sid, true);
-    S.optimistic = { text, at: Date.now() };
+    S.optimistic = [{ text: body, images: imgs.map((i) => i.url), at: Date.now() }];
     renderLive();
   } catch (e) {
     toast(e.message);
   } finally {
-    $("#n-go").disabled = false;
+    S.sending = false;
+    updateComposer();
   }
 }
 
@@ -1948,21 +2614,21 @@ function todoDay(k, today, first) {
     const text = editing
       ? `<input class="todo-name" data-id="${esc(x.id)}" value="${esc(x.text)}" maxlength="200" autocomplete="off" spellcheck="false" aria-label="名前を直す">`
       : `<span class="todo-text">${esc(x.text)}</span>`;
-    return `<li class="todo-item${x.done ? " done" : ""}" data-id="${esc(x.id)}"${editing ? "" : ' draggable="true"'}><input type="checkbox"${x.done ? " checked" : ""} aria-label="完了">${text}${x.note && !editing ? `<span class="todo-note-mark" data-tip="メモあり">${TODO_NOTE}</span>` : ""}${editing ? `<span class="todo-acts">${x.done ? "" : `<button type="button" class="icon-btn todo-act todo-copy" data-tip="${tip}" aria-label="${tip}">${TODO_COPY}</button>`}<button type="button" class="icon-btn todo-act todo-del" data-tip="消す" aria-label="消す">${TODO_DEL}</button></span>` : ""}</li>`;   // 複製と消すは編集状態のときだけ（普段は出さず、幅も取らない）
+    return `<li class="todo-item${x.done ? " done" : ""}" data-id="${esc(x.id)}"${editing ? "" : ' draggable="true"'}><input type="checkbox"${x.done ? " checked" : ""} aria-label="完了">${text}${x.note && !editing ? `<span class="todo-note-mark">${TODO_NOTE}</span>` : ""}${editing ? `<span class="todo-acts">${x.done ? "" : `<button type="button" class="icon-btn todo-act todo-copy" aria-label="${tip}">${TODO_COPY}</button>`}<button type="button" class="icon-btn todo-act todo-del" aria-label="消す">${TODO_DEL}</button></span>` : ""}</li>`;   // 複製と消すは編集状態のときだけ（普段は出さず、幅も取らない）
   }).join("");
   const add = editing ? `<div class="todo-add"><input class="todo-in" data-date="${k}" value="${esc(TODO.drafts[k] || "")}" autocomplete="off" spellcheck="false" maxlength="200" placeholder="やることを追加" aria-label="${esc(label)}にやることを追加"></div>` : "";
   const tipEdit = editing ? "編集を終える" : "編集";
-  const goPrev = first ? `<button type="button" class="icon-btn todo-prev" data-tip="1日前" aria-label="1日前">${TODO_PREV}</button>` : "";
-  const goNext = first ? `<button type="button" class="icon-btn todo-next" data-tip="1日後" aria-label="1日後">${TODO_NEXT}</button>` : "";
-  const sweep = done.length ? `<button type="button" class="icon-btn todo-sweep" data-tip="完了したものを消す" aria-label="${esc(label)}の完了したものを消す">${TODO_SWEEP}</button>` : "";
-  const fold = first ? `<button type="button" class="icon-btn todo-fold" data-tip="閉じる（Esc）" aria-label="Todo を閉じる">${TODO_FOLD}</button>` : "";
+  const goPrev = first ? `<button type="button" class="icon-btn todo-prev" aria-label="1日前">${TODO_PREV}</button>` : "";
+  const goNext = first ? `<button type="button" class="icon-btn todo-next" aria-label="1日後">${TODO_NEXT}</button>` : "";
+  const sweep = done.length ? `<button type="button" class="icon-btn todo-sweep" aria-label="${esc(label)}の完了したものを消す">${TODO_SWEEP}</button>` : "";
+  const fold = first ? `<button type="button" class="icon-btn todo-fold" aria-label="Todo を閉じる">${TODO_FOLD}</button>` : "";
   const named = k === today ? dayName(k) : "";   // 「今日」の名前を出すのは今日だけ。ほかの日は日付だけ
   const when = named ? `<span class="todo-day-name todo-day-word">${named}</span><span class="todo-day-date">${dayDate(k)}</span>` : `<span class="todo-day-name">${dayDate(k)}</span>`;   // 「今日」の語は狭いときに消せるよう別のクラスにしておく（日付だけでもオレンジで今日と分かる）
   const pad = '<span class="todo-pad"></span>';   // ボタンが無い行は同じ幅の空きを置いて、ごみ箱の位置をそろえる
   // 見出しは 左=閉じる（先頭の日だけ）・真ん中=‹ 日付 ›（先頭の日だけ矢印）・右=完了を消す・編集（編集は先頭の日の1つだけ。見えている日がまとめて編集状態になる）。先頭の日が今日でないときは、日付を押すと今日に戻る
-  const mid = first && TODO.off !== 0 ? `<button type="button" class="todo-label todo-today" data-tip="今日に戻る" aria-label="今日に戻る">${when}</button>` : `<span class="todo-label">${when}</span>`;
+  const mid = first && TODO.off !== 0 ? `<button type="button" class="todo-label todo-today" aria-label="今日に戻る">${when}</button>` : `<span class="todo-label">${when}</span>`;
   return `<section class="todo-day${k === today ? " is-today" : ""}" data-date="${k}">
-    <div class="todo-day-head${first ? " first" : ""}"><span class="todo-side">${fold}</span><span class="todo-mid">${goPrev}${mid}${goNext}</span><span class="todo-tools">${sweep}${first ? `<button type="button" class="icon-btn todo-edit-btn${editing ? " on" : ""}" data-tip="${tipEdit}" aria-label="${tipEdit}" aria-pressed="${editing}">${editing ? TODO_CHECK : TODO_PENCIL}</button>` : pad}</span></div>
+    <div class="todo-day-head${first ? " first" : ""}"><span class="todo-side">${fold}</span><span class="todo-mid">${goPrev}${mid}${goNext}</span><span class="todo-tools">${sweep}${first ? `<button type="button" class="icon-btn todo-edit-btn${editing ? " on" : ""}" aria-label="${tipEdit}" aria-pressed="${editing}">${editing ? TODO_CHECK : TODO_PENCIL}</button>` : pad}</span></div>
     <ul class="todo-list">${rows || '<li class="todo-empty">なし</li>'}</ul>${add}
   </section>`;
 }
@@ -1980,6 +2646,7 @@ function renderTodo() {
   const ctl = mine && ["todo-prev", "todo-today", "todo-next"].find((c) => ae.classList.contains(c));
   const focus = mine && ae.classList.contains("todo-in") ? { add: ae.dataset.date } : mine && ae.classList.contains("todo-name") ? { name: ae.dataset.id } : ctl ? { ctl } : null;
   body.innerHTML = [left, addDays(left, 1)].map((k, i) => todoDay(k, today, i === 0)).join("");
+  if (typeof todoLinkDecorate === "function") todoLinkDecorate(body);   // 会話に紐づいた項目に印を付ける（todolink.js）
   if (TODO.noteId) placeTodoNote();   // 並びが変わっても、開いているメモの吹き出しは項目についていく
   if (focus && focus.ctl) { (body.querySelector("." + focus.ctl) || body.querySelector(".todo-next")).focus({ preventScroll: true }); return; }   // 今日に戻ると「今日」ボタンは消える
   const inp = !focus ? null : focus.add ? [...body.querySelectorAll(".todo-in")].find((n) => n.dataset.date === focus.add) : [...body.querySelectorAll(".todo-name")].find((n) => n.dataset.id === focus.name);
@@ -1995,13 +2662,14 @@ function openTodoNote(id) {
   const it = TODO.items.find((x) => x.id === id);
   if (!it) return;
   if (TODO.noteId) todoNoteCommitTitle();   // 別の項目のメモを開いていたら、その名前を確定してから移る
-  hideTip();
+  
   TODO.noteId = id;
   TODO.noteAt = performance.now();
   $("#tn-day").textContent = `${dayName(it.date) ? dayName(it.date) + " " : ""}${dayDate(it.date)}`;
   $("#tn-title").value = it.text;
   const note = $("#tn-note");
   note.value = it.note || "";
+  if (typeof todoLinkNote === "function") todoLinkNote(it);   // 紐づいた会話と「会話を始める」（todolink.js）
   $("#dlg-todo").hidden = false;
   placeTodoNote();
   if ($("#dlg-todo").hidden) return;   // 置く場所が無ければ（項目が見えない）閉じている
@@ -2050,7 +2718,7 @@ function wireTodo() {
   renderTodo();
   const body = $("#todo-body");
   const itemOf = (el) => { const li = el.closest(".todo-item"); return li ? TODO.items.find((x) => x.id === li.dataset.id) : null; };
-  const change = () => { hideTip(); todoSave(); renderTodo(); };
+  const change = () => { todoSave(); renderTodo(); };
   const pencil = () => body.querySelector(".todo-edit-btn");
   // メモの吹き出し: 書いたら自動で保存。閉じるのは×・もう一度同じ項目を押す・外側を押す・Esc。別の項目を押すとそちらに移る
   $("#dlg-todo").addEventListener("click", (e) => { if (e.target.closest("[data-close]")) closeTodoNote(); });
@@ -2073,8 +2741,8 @@ function wireTodo() {
   $("#tn-title").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); todoNoteCommitTitle(); $("#tn-note").focus(); }
   });
-  $("#todo-btn").addEventListener("click", () => { hideTip(); todoSetOpen(!TODO.open); });
-  const go = (off) => { hideTip(); TODO.edit.clear(); TODO.drafts = {}; TODO.off = off; renderTodo(); };
+  $("#todo-btn").addEventListener("click", () => { todoSetOpen(!TODO.open); });
+  const go = (off) => { TODO.edit.clear(); TODO.drafts = {}; TODO.off = off; renderTodo(); };
   // 追加の欄の書きかけを項目にする
   const addDraft = (date) => {
     const v = (TODO.drafts[date] || "").trim();
@@ -2102,7 +2770,7 @@ function wireTodo() {
     const t = e.target;
     if (t.closest(".todo-edit-btn")) {
       // 編集マーク（先頭の日の右上に1つだけ）: 見えている日をまとめて編集状態にする（追加の欄が出て、名前を直接書き換えられる）。もう一度押すと終える
-      hideTip();
+      
       const dates = [...body.querySelectorAll(".todo-day")].map((d) => d.dataset.date);
       if (dates.some((d) => TODO.edit.has(d))) { dates.forEach((d) => { TODO.edit.delete(d); addDraft(d); }); todoSave(); renderTodo(); pencil()?.focus({ preventScroll: true }); return; }
       dates.forEach((d) => TODO.edit.add(d));
@@ -2110,7 +2778,7 @@ function wireTodo() {
       const inp = body.querySelector(".todo-in");
       if (inp) { inp.focus({ preventScroll: true }); inp.scrollIntoView({ block: "nearest" }); }
     } else if (t.closest(".todo-fold")) {
-      hideTip(); todoSetOpen(false);
+      todoSetOpen(false);
     } else if (t.closest(".todo-prev")) {
       go(TODO.off - 1);
     } else if (t.closest(".todo-next")) {
@@ -2184,7 +2852,7 @@ function wireTodo() {
     const li = e.target.closest ? e.target.closest(".todo-item") : null;
     if (!li) { e.preventDefault(); return; }
     dragId = li.dataset.id;
-    hideTip();
+    
     e.dataTransfer.effectAllowed = "move";
     e.dataTransfer.setData("text/plain", dragId);
     li.classList.add("dragging");
@@ -2224,8 +2892,9 @@ function wireTodo() {
 }
 
 function wire() {
-  wireTips();
   const listClick = (e) => {
+    const nw = e.target.closest(".grp-new");
+    if (nw) { startNewChat(nw.dataset.new); return; }   // プロジェクト見出しの「＋」: そのフォルダで新しい会話
     const act = e.target.closest(".item-act");
     if (act) {
       const gh = act.closest("[data-grp]");
@@ -2279,6 +2948,12 @@ function wire() {
     select(it.dataset.sid);
     if (e.currentTarget.id === "hd-list") closeHidden(false);  // 非表示のダイアログからは、開いたらダイアログを閉じて会話を見せる
   };
+  const inbox = $("#inbox");
+  inbox.addEventListener("click", (e) => { const o = e.target.closest(".orb"); if (o) { setPeek(""); select(o.dataset.orb); } });
+  inbox.addEventListener("mouseover", (e) => { const o = e.target.closest(".orb"); if (o && !o.classList.contains("out")) setPeek(o.dataset.orb); });
+  inbox.addEventListener("mouseleave", () => setPeek(""));
+  inbox.addEventListener("focusin", (e) => { const o = e.target.closest(".orb"); if (o) setPeek(o.dataset.orb); });
+  inbox.addEventListener("focusout", () => setPeek(""));
   $("#list").addEventListener("click", listClick);
   $("#hd-list").addEventListener("click", listClick);
   $("#log").addEventListener("click", (e) => {
@@ -2296,7 +2971,10 @@ function wire() {
     const cp = e.target.closest(".copy");
     if (cp) copy(cp.parentElement.querySelector("code").textContent, "コード");
   });
-  $("#scroller").addEventListener("scroll", () => { if (nearBottom()) $("#to-bottom").hidden = true; queuePin(); });
+  // 一番下を見ているときに、入力欄が伸びる・待ちの行が出る・窓が縮むと、会話の欄が縮んで最後が下に隠れる。下に付いたままにする
+  let atBottom = true;
+  $("#scroller").addEventListener("scroll", () => { atBottom = nearBottom(); if (atBottom) $("#to-bottom").hidden = true; queuePin(); });
+  new ResizeObserver(() => { if (atBottom) toBottom(); }).observe($("#scroller"));
   $("#pin").addEventListener("click", () => {
     if (!pinFor) return;
     const sc = $("#scroller");
@@ -2311,6 +2989,9 @@ function wire() {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       send();
+    } else if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229 && !e.repeat) {
+      // 日本語入力の変換を取り消す Esc では止めない。打ちかけの文は残す
+      if (S.run && S.run.state === "running" && Date.now() - (S.btwClosedAt || 0) > 800) { e.preventDefault(); escStop(); }
     }
   });
   setupImages();
@@ -2330,26 +3011,72 @@ function wire() {
   }, true);
   $("#btn-send").addEventListener("click", send);
   $("#btn-stop").addEventListener("click", stop);
-  ["#model", "#effort", "#n-model", "#n-effort"].forEach((id) => enhanceSelect($(id)));
+  ["#model", "#effort"].forEach((id) => enhanceSelect($(id)));
+  $("#model")._onSync = $("#effort")._onSync = renderMainBtn;   // 値が変わるたびにモデル名ボタンの表示を合わせる
+  renderMainBtn();
+  $("#btn-model").addEventListener("click", () => openSplitMenu("main"));
   // デフォルトモデルは設定で決める。入力欄で変えた分はその場だけ（前の版で残していた値は、未設定のときの初期値に引き継ぐ）
   const known = (v) => MODEL_CHOICES.some(([k]) => k === v);
   let defModel = LS.get("defaultModel", LS.get("model", ""));
   if (!known(defModel)) defModel = "";
   S.defModel = defModel;
-  const setModel = (v) => { defModel = S.defModel = v; LS.set("defaultModel", v); $("#model").value = v; $("#n-model").value = v; };
+  const setModel = (v) => { defModel = S.defModel = v; LS.set("defaultModel", v); $("#model").value = v; };
   $("#model").value = defModel;
   let defEffort = LS.get("defaultEffort", LS.get("effort", ""));
   if (!EFFORT_CHOICES.includes(defEffort)) defEffort = "";
   S.defEffort = defEffort;
-  const setEffort = (v) => { defEffort = S.defEffort = v; LS.set("defaultEffort", v); $("#effort").value = v; $("#n-effort").value = v; };
+  const setEffort = (v) => { defEffort = S.defEffort = v; LS.set("defaultEffort", v); $("#effort").value = v; };
   $("#effort").value = defEffort;
-
-  $("#h-title").addEventListener("click", startRename);
-  $("#h-title-edit").addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); endRename(true); }
-    if (e.key === "Escape") endRename(false);
+  ["#model", "#effort"].forEach((id) => $(id).addEventListener("change", updateComposer));
+  setSplit("");
+  renderSplitBtns();
+  document.querySelectorAll(".tg[data-split]").forEach((b) => {
+    b.addEventListener("click", () => setSplit(S.split === b.dataset.split ? "" : b.dataset.split));
+    b.addEventListener("contextmenu", (e) => { e.preventDefault(); openSplitMenu(b.dataset.split); });
   });
+  document.querySelectorAll(".tgd[data-split-more]").forEach((b) => b.addEventListener("click", () => openSplitMenu(b.dataset.splitMore)));
+  $("#split-menu").addEventListener("click", (e) => {
+    const x = e.target.closest("button[data-k]");
+    if (!x) return;
+    const kind = splitMenuKind;
+    if (kind === "main") {   // 次に送る指示のモデル・effort（その場だけ。既定は設定で決める）
+      const sel = $(x.dataset.k === "model" ? "#model" : "#effort");
+      sel.value = x.dataset.v;
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    } else {
+      S.splitOpts = { ...S.splitOpts, [kind]: { ...splitOptOf(kind), [x.dataset.k]: x.dataset.v } };
+      LS.set("splitOpts", S.splitOpts);
+      renderSplitBtns();
+    }
+    renderSplitMenu();
+    if (e.detail === 0) $("#split-menu").querySelector(`button[data-k="${x.dataset.k}"][data-v="${x.dataset.v}"]`)?.focus();   // キーボードで選んだときだけフォーカスを戻す
+  });
+  setZukai(false);
+  $("#btn-zukai").addEventListener("click", () => setZukai(!S.zukai));
+  $("#zk-btn").addEventListener("click", openZukaiMenu);
+  $("#zk-menu").addEventListener("click", (e) => {
+    const x = e.target.closest("button[data-zk]");
+    if (!x) return;
+    window.open(`/zukai/${encodeURIComponent(x.dataset.zk)}`, "_blank", "noopener");
+    closeZukaiMenu();
+  });
+  document.addEventListener("mousedown", (e) => { if (!e.target.closest("#zk-menu, #zk-btn")) closeZukaiMenu(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeZukaiMenu(); });
+  window.addEventListener("blur", closeZukaiMenu);
+  loadZukai();
+  setInterval(() => { if (!document.hidden) loadZukai(); }, 15000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) loadZukai(); });
+  document.addEventListener("mousedown", (e) => { if (!e.target.closest("#split-menu, .tgd, #btn-model")) closeSplitMenu(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeSplitMenu(); });
+  window.addEventListener("blur", closeSplitMenu);
   $("#h-title-edit").addEventListener("blur", () => endRename(true));
+  $("#h-title-edit").addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;   // 日本語の変換中の Enter・Esc は変換の操作
+    if (e.key === "Enter") { e.preventDefault(); endRename(true); $("#input").focus(); }
+    else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); endRename(false); $("#input").focus(); }
+  });
+  // タイトルを押すと名前を変えられる（新しい会話の画面では、下の「名前」欄へ）
+  $("#h-title").addEventListener("click", () => { if (S.newChat) $("#nb-name").focus(); else startRename(); });
   // 右クリックのメニュー（一覧の行・見出し・⋯ ボタン）
   $("#list").addEventListener("contextmenu", (e) => {
     const it = e.target.closest(".item");
@@ -2382,17 +3109,27 @@ function wire() {
   $("#list").addEventListener("scroll", closeMenu);
   $("#scroller").addEventListener("scroll", closeMenu);
 
-  $("#btn-new").addEventListener("click", openNew);
-  $("#btn-new2").addEventListener("click", openNew);
-  $("#dlg-new").addEventListener("click", (e) => {
-    if (e.target === $("#dlg-new") || e.target.closest("[data-close]")) { closeNew(); return; }
-    const f = e.target.closest("[data-folder]");
-    if (f) { $("#n-folder").value = f.dataset.folder; folderTouched = false; renderFolders(); $("#n-text").focus(); }
+  $("#btn-new").addEventListener("click", startNewChat);
+  $("#btn-new2").addEventListener("click", startNewChat);
+  $("#nb-path").addEventListener("input", () => { clearTimeout(NEW.timer); const v = $("#nb-path").value; NEW.timer = setTimeout(() => newLs(v), 150); });
+  $("#nb-path").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    const only = !NEW.ok && $("#nb-dirs").querySelectorAll("button[data-d]");
+    if (only && only.length === 1) { setNewPath(short(joinPath(NEW.base, only[0].dataset.d)) + "/"); return; }   // 候補が1つなら補完する
+    $("#input").focus();
   });
-  $("#n-folder").addEventListener("input", () => { folderTouched = true; renderFolders(); });
-  $("#n-go").addEventListener("click", goNew);
-  $("#n-text").addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); goNew(); }
+  $("#nb-up").addEventListener("click", () => { if (NEW.parent) setNewPath(short(NEW.parent) + (NEW.parent === "/" ? "" : "/")); $("#nb-path").focus(); });
+  $("#nb-dirs").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-d]");
+    if (b) setNewPath(short(joinPath(NEW.base, b.dataset.d)) + "/");
+  });
+  $("#nb-cands").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-folder]");
+    if (!b) return;
+    NEW.full = b.dataset.folder;
+    setNewPath(short(b.dataset.folder));
+    $("#input").focus();
   });
 
   $("#btn-account").addEventListener("click", startLogin);
@@ -2473,7 +3210,16 @@ function wire() {
   $("#dlg-btw").addEventListener("click", (e) => {
     if (e.target === $("#dlg-btw") || e.target.closest("[data-close]")) closeBtw();
   });
-  $("#btw-copy").addEventListener("click", () => copy($("#dlg-btw")._answer || "", "答え"));
+  $("#btw-copy").addEventListener("click", () => {
+    const last = [...BTW.msgs].reverse().find((m) => m.role === "assistant");
+    if (last) copy(last.text, "答え");
+  });
+  btwWinInit();
+  $("#btw-send").addEventListener("click", () => btwFollow());
+  $("#btw-input").addEventListener("input", () => { btwSize(); btwSendState(); });
+  $("#btw-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); btwFollow(); }
+  });
 
   $("#scroller").addEventListener("mouseup", () => setTimeout(askShow, 0));
   $("#scroller").addEventListener("scroll", () => {
@@ -2496,18 +3242,17 @@ function wire() {
     if (e.key === "Escape" && !$("#dlg-confirm").hidden) { $("#dlg-confirm")._cancel(); return; }
     if (e.key === "Escape" && !$("#dlg-todo").hidden) { if (!e.isComposing) closeTodoNote(); return; }
     if (e.key === "Escape" && !$("#lightbox").hidden) { closeLightbox(); return; }
-    if (e.key === "Escape" && !$("#dlg-btw").hidden) { closeBtw(); return; }
+    if (e.key === "Escape" && btwEscTarget()) { if (!e.isComposing && e.keyCode !== 229) closeBtw(); return; }
     if (e.key === "Escape" && !$("#ask").hidden) { askHide(); return; }
     if (e.key === "Escape" && !$("#dlg-hidden").hidden) { closeHidden(); return; }
     if (e.key === "Escape" && !$("#dlg-settings").hidden) { closeSettings(); return; }
     if (e.key === "Escape" && !$("#menu").hidden) { closeMenu(); return; }
-    if (e.key === "Escape" && !$("#dlg-new").hidden) { closeNew(); return; }
     if (e.key === "Escape" && !$("#dlg-login").hidden) { closeLogin(); return; }
     if (e.key === "Escape" && TODO.open && $("#todo").contains(document.activeElement)) { todoSetOpen(false); return; }   // 最初から開いているので、Todo の中にいるときだけ閉じる
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") { e.preventDefault(); setSideOpen($("#app").classList.contains("side-closed")); return; }
     if (e.altKey && e.key === "ArrowUp") { e.preventDefault(); move(-1); return; }
     if (e.altKey && e.key === "ArrowDown") { e.preventDefault(); move(1); return; }
-    if (e.altKey && e.key.toLowerCase() === "n") { e.preventDefault(); openNew(); }
+    if (e.altKey && e.key.toLowerCase() === "n") { e.preventDefault(); startNewChat(); }
   });
   wireTodo();
   setInterval(tick, 1000);
