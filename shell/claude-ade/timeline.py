@@ -68,6 +68,7 @@ class _State:
         self.total = 0
         self.last: dict | None = None        # 最後の出来事（tool / say / result / user）
         self.task_dir = ""                   # 会話の中で最後に書いたタスクフォルダ
+        self.senders: list[str] = []         # 他のセッションから指示を送ってきた名前（初めて出た順。サブ1・サブ2の番号に使う）
         self.lock = threading.Lock()
 
 
@@ -92,6 +93,9 @@ def _feed(st: _State, entries: list[dict]) -> None:
                     continue
             st.steps.append(_new_step(e))
             st.total += 1
+            fr = e.get("from") or ""
+            if fr and fr not in st.senders and len(st.senders) < 40:
+                st.senders.append(fr)
             if len(st.steps) > STEP_KEEP:
                 del st.steps[: len(st.steps) - STEP_KEEP]
             st.last = {"k": "user", "ts": e.get("ts") or ""}
@@ -315,11 +319,11 @@ def build(sid: str, path: str, parse_lines) -> dict:
         _read(st, path, parse_lines)
         steps = [_step_out(s) for s in st.steps[-STEP_SHOW:]]
         last = dict(st.last) if st.last else None
-        total, task_dir = st.total, st.task_dir
+        total, task_dir, senders = st.total, st.task_dir, list(st.senders)
     now = None
     if last:
         if last["k"] == "tool":
-            now = {"k": "tool", "ts": last["ts"], "text": f"{last['name']}  {_line1(last['sum'], 80)}".strip()}
+            now = {"k": "tool", "ts": last["ts"], "text": str(last["name"]).strip()}   # ツール名だけ（引数の1行目はコードなどが出て読みにくい）
         elif last["k"] == "say":
             now = {"k": "say", "ts": last["ts"], "text": _gist(last["text"])}
         elif last["k"] == "result":
@@ -331,7 +335,7 @@ def build(sid: str, path: str, parse_lines) -> dict:
     if task is None and re.fullmatch(r"[0-9a-f-]{36}", sid):
         d = _explicit_dir(sid)
         task = task_info(d) if d else None
-    return {"steps": steps, "total": total, "now": now, "task": task}
+    return {"steps": steps, "total": total, "now": now, "task": task, "senders": senders}
 
 
 def written_task_dir(path: str, parse_lines) -> str:
