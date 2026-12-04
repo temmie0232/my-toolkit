@@ -1,0 +1,14 @@
+# my-toolkit: Codex 残り使用量ステータスライン
+#
+# ~/.codex/config.toml の既存 [tui] テーブルへ、この 2 キーだけをマージする。
+# マシン固有の model / sandbox / MCP / project 設定も入るため、config.toml
+# 全体の置換や symlink はしない。
+
+[tui]
+status_line = [
+  "five-hour-limit",
+  "weekly-limit",
+  "context-remaining",
+  "model-with-reasoning",
+]
+status_line_use_colors = false
