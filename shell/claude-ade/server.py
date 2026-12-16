@@ -888,9 +888,10 @@ class Run:
     def recent_injected(self) -> list[str]:
         return [t for at, t in self.injected if time.time() - at < INJECT_RECENT]
 
-    def same_opts(self, model: str, effort: str) -> bool:
-        """このプロセスのまま送れるか。空（Claude の設定に従う）へ戻すのは途中で切り替えられないので立ち上げ直す"""
-        return bool((model == self.want_model or model) and (effort == self.want_effort or effort))
+    def same_opts(self, effort: str) -> bool:
+        """このプロセスのまま送れるか。effort を空（Claude の設定に従う）へ戻すのは途中で切り替えられないので立ち上げ直す。
+        モデルの空は「この会話のモデルのまま」（画面の sendModel）で、立ち上げ直しても同じモデルになるので見ない"""
+        return bool(effort == self.want_effort or effort)
 
     def stale(self) -> bool:
         """返答が終わったあと、この画面の外で会話ファイルに書き足されたか"""
@@ -1775,8 +1776,8 @@ def start_send(sid: str, text: str, model: str, effort: str, images: list[dict],
     r = run_for(sid)
     mine = r if r and r.alive and r.sid == sid and r.state != "running" else None
     others = others_holding(sid)
-    if mine and (others or mine.stale() or not mine.same_opts(model, effort)):
-        # ほかで開かれた・外で書き足された・設定を Claude の既定に戻す → このプロセスの記憶は使わず読み直す
+    if mine and (others or mine.stale() or not mine.same_opts(effort)):
+        # ほかで開かれた・外で書き足された・effort を Claude の既定に戻す → このプロセスの記憶は使わず読み直す
         mine.close()
         mine = None
     if mine:
