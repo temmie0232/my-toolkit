@@ -1,0 +1,29 @@
+<z-title>VNet ピアリング: VM1 から VM3 に届くか</z-title>
+<z-row gap="90" align="start">
+  <z-group id="vnet1" label="VNet1 10.1.0.0/16（東日本）" icon="cloud">
+    <z-group id="sub1" label="Subnet1 10.1.0.0/24" solid>
+      <z-box id="vm1" icon="vm" sub="10.1.0.4">VM1</z-box>
+    </z-group>
+  </z-group>
+  <z-group id="vnet2" label="VNet2 10.2.0.0/16（東日本）" icon="cloud">
+    <z-group label="Subnet2 10.2.0.0/24" solid>
+      <z-box id="vm2" icon="vm" sub="10.2.0.4">VM2</z-box>
+    </z-group>
+  </z-group>
+  <z-group id="vnet3" label="VNet3 10.3.0.0/16（西日本）" icon="cloud">
+    <z-group label="Subnet3 10.3.0.0/24" solid>
+      <z-box id="vm3" icon="vm" sub="10.3.0.4">VM3</z-box>
+    </z-group>
+  </z-group>
+</z-row>
+<z-link id="p12" from="vnet1" to="vnet2" both label="ピアリング"></z-link>
+<z-link id="p23" from="vnet2" to="vnet3" both label="ピアリング"></z-link>
+<z-link id="f12" from="vm1" to="vm2" hide fs="b" ts="b" bend="70"></z-link>
+<z-link id="f13" from="vm1" to="vm3" c="red" dashed hide label="✕ 届かない" lpos="0.5" fs="b" ts="b" bend="120"></z-link>
+<z-note id="why" hide>ピアリングは「つないだ 2 つの間だけ」の専用通路。VNet2 を経由して VNet3 へ抜けることはできない（推移しない）</z-note>
+<z-steps>
+VNet（Azure 上の自分専用ネットワーク）が 3 つあり、1–2 と 2–3 だけピアリング（VNet 同士を直結する設定）されている
+VM1 → VM2 は、VNet1 と VNet2 が直結されているので <b>届く</b> | flow: f12 | hl: p12
+VM1 → VM3 は、VNet1 と VNet3 の間に直結がないので <b>届かない</b> | mark: f13 vm3 | hl: vm1
+VNet2 を通って抜けることはできない。届かせるには VNet1–VNet3 にもピアリングを足す | hl: why vnet2
+</z-steps>

@@ -4,8 +4,8 @@
 // todoLoad が知らない項目を落とすので、本体に足すと消えるため。
 //
 // 流れ:
-//   1. メモの吹き出し（項目を押すと開く）の「この Todo で会話を始める」→ 新しい会話の画面。
-//      入力欄には Todo の文・メモ・「task-intake に登録してから始める」指示と、目印「ADE Todo: <id>」が入る
+//   1. メモの吹き出し（項目を押すと開く）の「開始」→ 新しい会話の画面。
+//      入力欄には Todo の文・メモと、目印「ADE Todo: <id>」が入る
 //   2. 送ると app.js が todoLinkCreated(会話 ID, 送った文) を呼ぶ。目印から項目を引いて紐づける
 //      （目印は文に入っているので、送る前に再読み込みしても紐づく）
 //   3. 紐づいた項目の行に、会話の状態の点・T 番号・進み具合を出す。押すとその会話を開く。
@@ -21,6 +21,8 @@ const TDL = {
 const TDL_FRESH = 20000;            // 会話のタスク情報を取り直す間隔（ms）
 const TDL_MARK_RE = /（ADE Todo: ([a-z0-9]{4,40})）/;
 const TDL_CHAT = `<svg viewBox="0 0 20 20" width="13" height="13" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v5a2.5 2.5 0 0 1-2.5 2.5H9l-3.5 3v-3h0A1.5 1.5 0 0 1 4 11.5z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>`;
+
+const TDL_GO = `<svg viewBox="0 0 20 20" width="12" height="12" aria-hidden="true"><path d="M7.5 5l5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
 function tdlSave() { LS.set("todoLinks", TDL.links); }
 
@@ -59,39 +61,18 @@ function tdlProg(t) {
   return t.total ? `${t.done}/${t.total}` : "";
 }
 
-// renderTodo のあとに呼ばれる。紐づいた項目の行の右に、点・T 番号・進捗の印（押すと会話を開く）を足す
+// renderTodo のあとに呼ばれる。消えた項目の紐づけを落とす（行の右の印は出さない）
 function todoLinkDecorate(body) {
   // 消えた項目の紐づけは落とす
   const ids = new Set(TODO.items.map((x) => x.id));
   let pruned = false;
   for (const k of Object.keys(TDL.links)) if (!ids.has(k)) { delete TDL.links[k]; pruned = true; }
   if (pruned) tdlSave();
-  for (const li of body.querySelectorAll(".todo-item[data-id]")) {
-    const sid = TDL.links[li.dataset.id];
-    const old = li.querySelector(".tdl-chip");
-    if (!sid || li.querySelector(".todo-name")) { old?.remove(); continue; }   // 編集状態の行には出さない
-    const t = tdlTask(sid);
-    const label = [t?.no, tdlProg(t)].filter(Boolean).join(" ");
-    const tip = `${S.items?.get(sid)?.name || "会話"}（${tdlStatusWord(sid)}）${t ? ` · ${t.no || ""} ${t.name || ""}` : ""} — 押すと開く`;
-    const html = `<span class="tdl-dot ${tdlStatus(sid)}" aria-hidden="true"></span>${label ? `<span class="tdl-label">${esc(label)}</span>` : ""}`;
-    if (old) {
-      if (old.innerHTML !== html) old.innerHTML = html;
-      old.title = tip; old.setAttribute("aria-label", tip);
-      continue;
-    }
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "tdl-chip";
-    b.dataset.sid = sid;
-    b.title = tip;
-    b.setAttribute("aria-label", tip);
-    b.innerHTML = html;
-    const mark = li.querySelector(".todo-note-mark");
-    li.insertBefore(b, mark || null);
-  }
+  // 行の右には会話の印（点・T 番号・進捗）を出さない。Todo はタイトルだけ。会話への道はメモの吹き出し（todoLinkNote）に残る
+  for (const old of body.querySelectorAll(".tdl-chip")) old.remove();
 }
 
-// openTodoNote から呼ばれる。吹き出しの下に、紐づいた会話の情報か「会話を始める」を出す
+// openTodoNote から呼ばれる。吹き出しの下に、紐づいた会話の情報か「開始」を出す
 function todoLinkNote(it) {
   const pop = $("#dlg-todo");
   let box = pop.querySelector(".tdl-note");
@@ -103,25 +84,19 @@ function todoLinkNote(it) {
   box.dataset.id = it.id;
   const sid = TDL.links[it.id];
   if (!sid) {
-    box.innerHTML = `<button type="button" class="tdl-start">${TDL_CHAT}<span>この Todo で会話を始める</span></button>
-      <div class="tdl-hint">task-intake に登録してから始める指示が入る。送るまでは何も起きない</div>`;
+    box.innerHTML = `<button type="button" class="tdl-start">${TDL_CHAT}<span>開始</span></button>`;
     return;
   }
-  const t = tdlTask(sid);
+  // 会話のタイトルと「開始」だけ。T 番号・進み具合・今やっている行は出さない
   const name = S.items?.get(sid)?.name || `会話 ${sid.slice(0, 8)}`;
-  const now = t ? ((t.overall || {})["今"] || (t.doing || []).map((r) => `${r.id} ${r.what}`).join(" / ")) : "";
-  box.innerHTML = `<div class="tdl-sess">
-      <span class="tdl-dot ${tdlStatus(sid)}" aria-hidden="true"></span>
-      <button type="button" class="tdl-open" title="この会話を開く">${esc(name)}</button>
-      <span class="tdl-word">${tdlStatusWord(sid)}</span>
-    </div>
-    ${t ? `<div class="tdl-task"><span class="tdl-no">${esc(t.no || "タスク")}</span>${esc(t.name || "")}${tdlProg(t) ? `<span class="tdl-prog">${esc(tdlProg(t))}</span>` : ""}</div>${now && !now.includes("{{") ? `<div class="tdl-now"><span class="tdl-k">今</span>${esc(now)}</div>` : ""}` : `<div class="tdl-hint">まだタスクに登録されていない（会話が task-intake で登録すると出る）</div>`}
-    <div class="tdl-acts"><button type="button" class="tdl-start sub">${TDL_CHAT}<span>別の会話を始める</span></button><button type="button" class="tdl-unlink">紐づけを外す</button></div>`;
+  const tip = `${name}（${tdlStatusWord(sid)}）— 押すと開く`;
+  box.innerHTML = `<button type="button" class="tdl-open" title="${esc(tip)}"><span class="tdl-dot ${tdlStatus(sid)}" aria-hidden="true"></span><span class="tdl-open-name">${esc(name)}</span><span class="tdl-open-go" aria-hidden="true">${TDL_GO}</span></button>
+    <button type="button" class="tdl-start">${TDL_CHAT}<span>開始</span></button>`;
 }
 
 function tdlPrompt(it) {
   const note = (it.note || "").trim();
-  return `Todo「${it.text}」をやる。（ADE Todo: ${it.id}）\n${note ? `\nメモ:\n${note}\n` : ""}\n始める前に、task-intake で ~/work/todo に登録して（本人発のタスク）、タスクフォルダを作り、進捗管理表の「セッション:」にこの会話の ID（echo $CLAUDE_CODE_SESSION_ID）を書いて。`;
+  return `Todo「${it.text}」をやる。（ADE Todo: ${it.id}）${note ? `\n\nメモ:\n${note}` : ""}`;
 }
 
 async function tdlStart(it) {
@@ -167,7 +142,6 @@ function todoLinkCreated(sid, text) {
     if (!it) return;
     if (e.target.closest(".tdl-start")) { tdlStart(it); return; }
     if (e.target.closest(".tdl-open")) { const sid = TDL.links[it.id]; closeTodoNote(false); if (sid) select(sid); return; }
-    if (e.target.closest(".tdl-unlink")) { delete TDL.links[it.id]; tdlSave(); renderTodo(); todoLinkNote(it); return; }
   });
   // 別の窓で紐づけが変わったら取り込む
   window.addEventListener("storage", (e) => {

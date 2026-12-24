@@ -38,7 +38,7 @@ import tempfile
 import time
 import urllib.request
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -58,6 +58,8 @@ CONFIG = Path(os.environ.get("CLAUDE_ADE_CONFIG") or HOME / ".config" / "claude-
 TRASH = Path(os.environ.get("CLAUDE_ADE_TRASH") or HOME / ".local" / "share" / "claude-ade" / "trash")
 PORT = int(os.environ.get("CLAUDE_ADE_PORT") or 47800)
 CLAUDE_BIN = os.environ.get("CLAUDE_ADE_CLAUDE") or shutil.which("claude") or str(HOME / ".local" / "bin" / "claude")
+# Windows の Chrome（claude-ade の窓を開くのと同じもの）。ログインの画面を、今使っている Chrome の新しいタブで開くのに使う
+CHROME = os.environ.get("CLAUDE_ADE_CHROME") or "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe"
 STATIC = HERE / "static"
 STATIC_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
                 ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml"}
@@ -68,7 +70,11 @@ RECENT_MAX = 40
 TAIL_BYTES = 3_000_000
 MAX_ENTRIES = 800
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-MODELS = {"", "opus", "sonnet", "haiku"}
+MODELS = {"", "opus", "sonnet", "haiku", "local"}
+# 社内のローカルモデル（Anthropic 形式の /v1/messages を話すサーバー）。接続先は公開リポジトリに書けないので Git 管理外のファイルから読む。
+# 中身は {"model": "qwen4", "baseUrl": "http://host:port", "label": "qwen4（ローカル）", "contextWindow": 163840, "apiKey": ""}。
+# model と baseUrl だけ必須（OpenAI 互換の設定 JSON の "provider" 等は読み捨てる）
+LOCAL_MODEL_FILE = Path(os.environ.get("CLAUDE_ADE_LOCAL_MODEL") or HOME / ".config" / "claude-ade" / "local-model.json")
 EFFORTS = {"", "low", "medium", "high", "xhigh", "max"}
 # 親の Claude Code から漏れると子の claude が「入れ子のセッション」扱いになる変数
 CHILD_ENV_DROP = {"CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_CODE_ENTRYPOINT",
@@ -158,7 +164,21 @@ def short_path(p: str) -> str:
 _paste_re = re.compile(r'\n?</?pasted_content(?: id="[^"]*")?>\n?')
 
 
-def user_text(s: str) -> tuple[str | None, str]:
+# 入力欄の「サブ」「分割」「図解」「進捗」のボタンが送る文の先頭に付ける指示（static/app.js の splitPrefix・
+# ZUKAI_PREFIX・progressPrefix）。claude にはそのまま届けてスキルを使わせ、画面には出さずに小さな印だけ出す
+_ade_prefix_re = re.compile(r"\[(分担: サブエージェント|分担: セッション分割|図解|進捗)\][^\n]*\n\n")
+ADE_TAGS = {"分担: サブエージェント": "サブ", "分担: セッション分割": "分割", "図解": "図解", "進捗": "進捗"}
+
+
+def strip_ade_prefix(s: str) -> tuple[list[str], str]:
+    tags = []
+    while (m := _ade_prefix_re.match(s)):
+        tags.append(ADE_TAGS[m.group(1)])
+        s = s[m.end():]
+    return tags, s
+
+
+def user_text(s: str, tags: list | None = None) -> tuple[str | None, str]:
     m = _cmd_re.search(s)
     if m:
         a = _args_re.search(s)
@@ -167,6 +187,9 @@ def user_text(s: str) -> tuple[str | None, str]:
     if m:
         return "command", "! " + m.group(1).strip()
     s = _paste_re.sub("\n", _drop_re.sub("", s)).strip()
+    found, s = strip_ade_prefix(s)
+    if tags is not None:
+        tags.extend(found)
     return ("user", s) if s else (None, "")
 
 
@@ -232,6 +255,11 @@ def result_text(c) -> str:
     return ""
 
 
+def result_images(c) -> list[dict]:
+    """tool_result の content の中の画像ブロック（出てくる順）"""
+    return [b for b in (c if isinstance(c, list) else []) if isinstance(b, dict) and b.get("type") == "image"]
+
+
 def parse_obj(o: dict, meta: dict) -> list[dict]:
     t = o.get("type")
     if t == "ai-title" and o.get("aiTitle"):
@@ -255,9 +283,10 @@ def parse_obj(o: dict, meta: dict) -> list[dict]:
             blocks = p if isinstance(p, list) else [{"type": "text", "text": str(p)}]
             raw = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
             images = sum(1 for b in blocks if isinstance(b, dict) and b.get("type") == "image")
-            kind, txt = user_text(raw) if raw.strip() else ("user", "")
+            tags: list[str] = []
+            kind, txt = user_text(raw, tags) if raw.strip() else ("user", "")
             if kind == "user" and (txt or images):
-                return [{"k": "user", "text": txt, "images": images, "ts": ts or a.get("timestamp") or "", "id": uid, "mid": True}]
+                return [{"k": "user", "text": txt, "images": images, "ts": ts or a.get("timestamp") or "", "id": uid, "mid": True, "tags": tags}]
         return []
     if t == "user":
         if o.get("isMeta"):
@@ -272,7 +301,7 @@ def parse_obj(o: dict, meta: dict) -> list[dict]:
             return []  # 要約の本文は出さない。区切りは直前の compact_boundary（会話を圧縮した）の1本だけ
         c = (o.get("message") or {}).get("content")
         blocks = [{"type": "text", "text": c}] if isinstance(c, str) else (c if isinstance(c, list) else [])
-        out, texts, imgs = [], [], 0
+        out, texts, imgs, tags = [], [], 0, []
         for b in blocks:
             if not isinstance(b, dict):
                 continue
@@ -282,7 +311,7 @@ def parse_obj(o: dict, meta: dict) -> list[dict]:
                     # 止めたときに claude が書く印。指示の吹き出しではなく区切りとして出す
                     out.append({"k": "divider", "text": "中断した", "ts": ts, "id": uid + ":i"})
                     continue
-                kind, txt = user_text(b.get("text", ""))
+                kind, txt = user_text(b.get("text", ""), tags)
                 if kind == "command":
                     out.append({"k": "command", "text": txt, "ts": ts, "id": uid + ":c"})
                 elif kind:
@@ -291,17 +320,30 @@ def parse_obj(o: dict, meta: dict) -> list[dict]:
                 imgs += 1
             elif bt == "tool_result":
                 txt = result_text(b.get("content"))
-                out.append({"k": "result", "tool": b.get("tool_use_id"), "text": txt[:4000],
-                            "more": len(txt) > 4000, "lines": txt.count("\n") + 1 if txt else 0,
-                            "err": bool(b.get("is_error"))})
+                ent = {"k": "result", "tool": b.get("tool_use_id"), "text": txt[:4000],
+                       "more": len(txt) > 4000, "lines": txt.count("\n") + 1 if txt else 0,
+                       "err": bool(b.get("is_error"))}
+                shots = len(result_images(b.get("content")))
+                if shots:
+                    # ツールが返した画像（スクリーンショット・Read で開いた画像）。行の uuid と枚数だけ持ち、中身は /api/image?r=1 で取る
+                    ent["shots"], ent["rid"] = shots, uid
+                out.append(ent)
         if texts or imgs:
-            out.insert(0, {"k": "user", "text": "\n\n".join(texts), "images": imgs, "ts": ts, "id": uid})
+            out.insert(0, {"k": "user", "text": "\n\n".join(texts), "images": imgs, "ts": ts, "id": uid, "tags": tags})
         return out
     if t == "assistant":
         m = o.get("message") or {}
         model = m.get("model") or ""
         if model and model != "<synthetic>":
             meta["model"] = model
+            us = m.get("usage") or {}
+            used = sum(int(us.get(k) or 0) for k in
+                       ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"))
+            if used:
+                # 右上のコンテキスト表示。最新の返答で送った量＋書いた量が、次に送る量のおおよそになる
+                meta["ctx"] = used
+                if meta.get("ctx_for") != model:
+                    meta["ctx_for"], meta["ctx_max"] = model, ctx_window(model)
         out = []
         for i, b in enumerate(m.get("content") or []):
             if not isinstance(b, dict):
@@ -319,6 +361,7 @@ def parse_obj(o: dict, meta: dict) -> list[dict]:
                 out.append(e)
         return out
     if t == "system" and o.get("subtype") == "compact_boundary":
+        meta["ctx"] = 0   # 圧縮した後の量は次の返答まで分からない
         return [{"k": "divider", "text": "会話を圧縮した", "ts": ts, "id": uid}]
     return []
 
@@ -330,7 +373,8 @@ def parse_chunk(data: bytes, meta: dict) -> list[dict]:
 _b64_re = re.compile(rb'"data": ?"[A-Za-z0-9+/=]{2000,}"')
 
 
-def parse_lines(lines, meta: dict) -> list[dict]:
+def json_rows(lines) -> list[dict]:
+    """会話ファイルの行を JSON にする（読めない行は飛ばす）"""
     out: list[dict] = []
     for line in lines:
         if not line.strip():
@@ -343,15 +387,122 @@ def parse_lines(lines, meta: dict) -> list[dict]:
         except ValueError:
             continue
         if isinstance(o, dict):
-            try:
-                out.extend(parse_obj(o, meta))
-            except Exception:  # 形の違う行が1つあっても、会話ごと開けなくしない（SSE も落とさない）
-                continue
+            out.append(o)
     return out
 
 
-def find_image(path: str, uid: str, n: int) -> tuple[str, bytes] | None:
+def parse_objs(objs, meta: dict) -> list[dict]:
+    out: list[dict] = []
+    for o in objs:
+        try:
+            out.extend(parse_obj(o, meta))
+        except Exception:  # 形の違う行が1つあっても、会話ごと開けなくしない（SSE も落とさない）
+            continue
+    return out
+
+
+def parse_lines(lines, meta: dict) -> list[dict]:
+    return parse_objs(json_rows(lines), meta)
+
+
+# ---------------------------------------------------------------- 会話の枝（巻き戻すと古い枝が会話ファイルに残る）
+# 巻き戻すと、古い枝の行は会話ファイルに残ったまま、次の発言が戻した位置にぶら下がる（Esc 2回も、制御要求の
+# rewind_conversation も同じ）。制御要求で巻き戻すと last-prompt の行に rewound・cutUuid が付く。
+# 並列のツール呼び出し・フックの添付も枝分かれになるが、指示を含まない行き止まりなので巻き戻しと見分けられる
+
+_MAIN_TYPES = ("user", "assistant", "system", "attachment")
+
+
+def turn_row(o: dict) -> bool:
+    """人が打った user 行（指示・コマンド）。ツールの結果・中断の印・圧縮の要約・isMeta（スキルの本文・
+    別セッションからの依頼など）は含めない"""
+    if o.get("type") != "user" or o.get("isCompactSummary") or o.get("isMeta"):
+        return False
+    c = (o.get("message") or {}).get("content")
+    if isinstance(c, str):
+        return c.strip() not in INTERRUPTED
+    if not isinstance(c, list):
+        return False
+    texts, other = [], False
+    for b in c:
+        if not isinstance(b, dict):
+            continue
+        if b.get("type") == "tool_result":
+            return False
+        if b.get("type") == "text":
+            texts.append(str(b.get("text", "")).strip())
+        else:
+            other = True
+    return other or any(t and t not in INTERRUPTED for t in texts)
+
+
+def _up(o: dict):
+    return o.get("parentUuid") or o.get("logicalParentUuid")
+
+
+def branch_of(objs: list[dict], hint: dict | None = None) -> dict:
+    """読んだ範囲の行から今の枝を出す。leaf: 今の枝の先（最後の会話の行。巻き戻しの印がそれより後にあれば
+    印の leafUuid）、chain: leaf から parentUuid（圧縮の区切りは logicalParentUuid）をたどった uuid、
+    drops: 捨てた枝の行の番号、last: ファイル順で最後の会話の行の uuid。
+    hint は ADE が --resume-session-at で切ったときの位置（会話ファイルに印が無い間だけ使う。cut_hints）"""
+    byu: dict[str, int] = {}
+    leaf = cut = last = None
+    for i, o in enumerate(objs):
+        u = o.get("uuid")
+        if u and not o.get("isSidechain") and o.get("type") in _MAIN_TYPES:
+            byu[u] = i
+            leaf, cut, last = u, None, u
+        elif o.get("type") == "last-prompt" and o.get("rewound") is True:
+            leaf, cut = o.get("leafUuid") or None, o.get("cutUuid") or None
+    if hint and last and last == hint.get("after"):
+        leaf, cut = hint.get("leaf"), hint.get("cut")
+    res = {"leaf": leaf, "chain": set(), "drops": set(), "last": last, "byu": byu}
+    if not byu:
+        return res
+    kids: dict = {}
+    for u, i in byu.items():
+        kids.setdefault(_up(objs[i]), []).append(u)
+    chain: set = res["chain"]
+    top = None
+    u = leaf
+    while u and u in byu and u not in chain:
+        chain.add(u)
+        top = u
+        u = _up(objs[byu[u]])
+
+    def subtree(r: str) -> list[int]:
+        out, stack, seen = [], [r], set()
+        while stack:
+            x = stack.pop()
+            if x in seen or x in chain or x not in byu:
+                continue
+            seen.add(x)
+            out.append(byu[x])
+            stack.extend(kids.get(x, ()))
+        return out
+
+    drops: set = res["drops"]
+    if cut and cut in byu and cut not in chain:
+        drops.update(subtree(cut))
+    if len(chain) + len(drops) == len(byu):
+        return res                       # 枝分かれなし（いちばん多い場合）
+    heads = [c for p in chain for c in kids.get(p, ()) if c not in chain]
+    if top is not None and _up(objs[byu[top]]) is None and turn_row(objs[byu[top]]):
+        heads += [c for c in kids.get(None, ()) if c not in chain]   # 最初の発言まで戻して送り直した（根が2つ）
+    for h in heads:
+        if byu[h] in drops:
+            continue
+        rows = subtree(h)
+        # 分かれた先で指示を受けていれば捨てた枝。並列のツール呼び出しの片方・フックの添付は指示の無い行き止まり。
+        # 鎖へ戻れない行（読んだ範囲より前で切れている・圧縮の区切りのつながりが無い）は分からないので残す
+        if any(turn_row(objs[i]) for i in rows):
+            drops.update(rows)
+    return res
+
+
+def find_image(path: str, uid: str, n: int, nested: bool = False) -> tuple[str, bytes] | None:
     """uuid が uid の行（user 発言か、途中で送った発言）の n 枚目の画像ブロックを取り出す。
+    nested なら、発言に直接付いた画像ではなく、tool_result の中の画像（ツールが返したスクリーンショットなど）を数える。
     画面に出ている画像は会話ファイルの末尾にあるので、後ろから探す（前から1行ずつ読むと大きい会話で数十 ms かかる）"""
     needle = f'"uuid":"{uid}"'.encode()
     with open(path, "rb") as f:
@@ -376,7 +527,11 @@ def find_image(path: str, uid: str, n: int) -> tuple[str, bytes] | None:
                     c = (o.get("attachment") or {}).get("prompt")
                 else:
                     c = (o.get("message") or {}).get("content")
-                imgs = [b for b in (c if isinstance(c, list) else []) if isinstance(b, dict) and b.get("type") == "image"]
+                if nested:
+                    imgs = [im for b in (c if isinstance(c, list) else []) if isinstance(b, dict) and b.get("type") == "tool_result"
+                            for im in result_images(b.get("content"))]
+                else:
+                    imgs = result_images(c)
                 if n >= len(imgs):
                     return None
                 src = imgs[n].get("source") or {}
@@ -395,9 +550,34 @@ READ_STEP = 8_000_000         # 差分を1回に読む量
 LINE_MAX = 64_000_000         # これより長い1行は読まずに飛ばす
 
 
-def load_transcript(path: str) -> dict:
-    """会話ファイルの新しい側を読む。量は行の大きさの合計（1行は TAIL_LINE_COUNT まで数える）で TAIL_BYTES まで。
-    末尾の何MBかで切ると、画像つきの発言（1行が数MB）が並んだ会話では数件しか出なくなるので、行で数える"""
+def load_transcript(path: str, sid: str = "") -> dict:
+    """会話ファイルの新しい側を読む。巻き戻して捨てた枝は出さない（branch_of）"""
+    lines, end, truncated = tail_lines(path)
+    sub = os.sep + "subagents" + os.sep in path
+    meta: dict = {"sub": True} if sub else {}
+    objs = json_rows(lines)
+    if not sub:
+        drops = branch_of(objs, cut_hints.get(sid)).get("drops")
+        if drops:
+            objs = [o for i, o in enumerate(objs) if i not in drops]
+    entries = parse_objs(objs, meta)
+    if len(entries) > MAX_ENTRIES:
+        entries, truncated = entries[-MAX_ENTRIES:], True
+    if not sub:
+        # 入力欄に、この会話でいま使っているモデルを出すため（途中の /model の切り替えも含む）
+        meta["cur_model"] = session_model(path)
+    return {"entries": entries, "offset": end, "meta": meta, "truncated": truncated}
+
+
+def branch_state(path: str, sid: str = "") -> tuple[list[dict], dict]:
+    """会話ファイルの新しい側の行と、今の枝（branch_of）"""
+    objs = json_rows(tail_lines(path)[0])
+    return objs, branch_of(objs, cut_hints.get(sid))
+
+
+def tail_lines(path: str) -> tuple[list[bytes], int, bool]:
+    """会話ファイルの新しい側の行（古い順）と、読んだ終わりの位置。量は行の大きさの合計（1行は TAIL_LINE_COUNT まで
+    数える）で TAIL_BYTES まで。末尾の何MBかで切ると、画像つきの発言（1行が数MB）が並んだ会話では数件しか出なくなるので、行で数える"""
     lines: list[bytes] = []
     truncated = False
     with open(path, "rb") as f:
@@ -434,38 +614,33 @@ def load_transcript(path: str) -> dict:
                 truncated = True
         if not truncated and carry.strip():
             lines.append(carry)            # ファイルの最初の行
-    meta: dict = {"sub": True} if os.sep + "subagents" + os.sep in path else {}
     lines.reverse()
-    entries = parse_lines(lines, meta)
-    if len(entries) > MAX_ENTRIES:
-        entries, truncated = entries[-MAX_ENTRIES:], True
-    return {"entries": entries, "offset": end, "meta": meta, "truncated": truncated}
+    return lines, end, truncated
 
 
-def read_more(path: str, offset: int) -> tuple[list[dict], int, dict] | None:
-    """offset から後ろの完成した行だけ読む。ファイルが縮んでいたら None（読み直しの合図）"""
+def read_more(path: str, offset: int) -> tuple[list[dict], int] | None:
+    """offset から後ろの完成した行だけ読んで JSON の行にする。ファイルが縮んでいたら None（読み直しの合図）"""
     try:
         size = os.path.getsize(path)
     except OSError:
-        return [], offset, {}
+        return [], offset
     if size < offset:
         return None
     if size == offset:
-        return [], offset, {}
-    meta: dict = {"sub": True} if os.sep + "subagents" + os.sep in path else {}
+        return [], offset
     with open(path, "rb") as f:
         f.seek(offset)
         data = f.read(min(size - offset, READ_STEP))
         cut = data.rfind(b"\n") + 1
         if cut or size - offset <= len(data):
-            return parse_chunk(data[:cut], meta), offset + cut, meta
+            return json_rows(data[:cut].split(b"\n")), offset + cut
         # READ_STEP より長い1行（画像を何枚も付けた発言など）。ここで止まると、その先の差分が永久に届かない。
         # 行の終わりまで読み、長すぎる行は中身を見ずに飛ばす
         parts, n = [data], len(data)
         while True:
             chunk = f.read(READ_STEP)
             if not chunk:
-                return [], offset, meta     # まだ書いている途中
+                return [], offset     # まだ書いている途中
             i = chunk.find(b"\n")
             n += i + 1 if i >= 0 else len(chunk)
             if n <= LINE_MAX:
@@ -473,8 +648,61 @@ def read_more(path: str, offset: int) -> tuple[list[dict], int, dict] | None:
             if i >= 0:
                 break
         if n > LINE_MAX:
-            return [], offset + n, meta
-        return parse_chunk(b"".join(parts), meta), offset + n, meta
+            return [], offset + n
+        return json_rows(b"".join(parts).split(b"\n")), offset + n
+
+
+def last_main_uuid(path: str, offset: int, limit: int = 8_000_000) -> str | None:
+    """offset より前で、ファイル順で最後の会話の行の uuid（SSE で枝の切り替えを見分けるのに使う）"""
+    for ln in _lines_backward_from(path, offset, limit):
+        if b'"uuid"' not in ln:
+            continue
+        try:
+            o = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(o, dict) and o.get("uuid") and not o.get("isSidechain") and o.get("type") in _MAIN_TYPES:
+            return o["uuid"]
+    return None
+
+
+def _lines_backward_from(path: str, end: int, limit: int, block: int = 1_000_000):
+    """end より前の行を後ろから1行ずつ返す（limit バイトまで）"""
+    try:
+        f = open(path, "rb")
+    except OSError:
+        return
+    with f:
+        pos, carry, read = end, b"", 0
+        while pos > 0 and read < limit:
+            n = min(block, pos)
+            pos -= n
+            f.seek(pos)
+            parts = (f.read(n) + carry).split(b"\n")
+            read += n
+            carry = parts[0]
+            for ln in reversed(parts[1:]):
+                if ln.strip():
+                    yield ln
+        if pos == 0 and carry.strip():
+            yield carry
+
+
+def switches_branch(rows: list[dict], tip: str | None) -> tuple[bool, str | None]:
+    """追記された行に、枝の切り替え（巻き戻しの印・今の先ではない所にぶら下がる指示）があるか。tip はファイル順で
+    最後の会話の行。普通の指示は直前の会話の行にぶら下がる（本物の会話ファイル 479 本の指示 6941 件のうち、
+    そうでなかったのは巻き戻し・送り直しなどの 27 件。外れても会話を読み直すだけ）"""
+    hit = False
+    for o in rows:
+        if o.get("type") == "last-prompt" and o.get("rewound") is True:
+            hit = True
+        u = o.get("uuid")
+        if not u or o.get("isSidechain") or o.get("type") not in _MAIN_TYPES:
+            continue
+        if turn_row(o) and tip is not None and o.get("parentUuid") != tip:
+            hit = True
+        tip = u
+    return hit, tip
 
 
 _meta_cache: dict[str, tuple[float, dict]] = {}
@@ -655,7 +883,8 @@ def recent_sessions(exclude: set[str], gui: dict) -> list[dict]:
         if not m.get("first") and sid not in gui:
             continue
         lt = cs.last_turn(sid)
-        out.append({"sessionId": sid, "title": m.get("custom_title") or m.get("title") or m.get("first") or sid[:8],
+        out.append({"sessionId": sid, "title": m.get("custom_title") or m.get("title") or (gui.get(sid) or {}).get("ai_name")
+                    or m.get("first") or sid[:8],
                     "cwd": m.get("cwd", ""), "start_cwd": m.get("start_cwd", ""), "updated": mt, "entry": m.get("entry"),
                     "last_user": lt.get("user", ""), "last_assistant": lt.get("assistant", "")})
         if len(out) >= RECENT_MAX:
@@ -667,11 +896,148 @@ def recent_sessions(exclude: set[str], gui: dict) -> list[dict]:
 
 runs: dict[str, "Run"] = {}
 runs_lock = threading.Lock()
+# --resume-session-at で巻き戻した位置（制御要求 rewind_conversation が使えない claude のときだけ使う）。
+# この形では次の発言を送るまで会話ファイルに何も残らないので、それまで表示（branch_of）と次の起動（start_send）に使う。
+# sid -> {"leaf": 残す最後の行, "cut": 消した発言, "after": 巻き戻した時点でファイル順で最後の会話の行}
+cut_hints: dict[str, dict] = {}
+cut_bumps: dict[str, int] = {}        # 巻き戻した回数。変わったら SSE が画面に読み直させる
 
 
-def child_env() -> dict:
+def local_model() -> dict | None:
+    """ローカルモデルの設定。ファイルが無い・形がおかしいときは None（選択肢も出さない）"""
+    try:
+        d = json.loads(LOCAL_MODEL_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict):
+        return None
+    model, url = d.get("model"), d.get("baseUrl")
+    if not (isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9._:/-]{1,80}", model)
+            and isinstance(url, str) and re.fullmatch(r"https?://[^\s]+", url)):
+        return None
+    win = d.get("contextWindow")
+    label = d.get("label")
+    key = d.get("apiKey")
+    return {"model": model, "baseUrl": url.rstrip("/"),
+            "label": label[:40] if isinstance(label, str) and label.strip() else model,
+            "contextWindow": win if isinstance(win, int) and 8000 <= win <= 2_000_000 else 0,
+            "apiKey": key if isinstance(key, str) else ""}
+
+
+def is_local(model: str) -> bool:
+    """画面で選んだ local か、会話ファイルに残っているローカルモデルの名前か"""
+    if not model:
+        return False
+    if model == "local":
+        return True
+    cfg = local_model()
+    return bool(cfg and model == cfg["model"])
+
+
+LOCAL_LOAD_TTL = 3   # 画面をいくつ開いていても、サーバーへ聞くのはこの秒数に1回まで
+_local_load_lock = threading.Lock()
+_local_load_cache: tuple[float, str, dict] = (0.0, "", {})
+
+
+def local_load_mine(base_url: str) -> tuple[int, int] | None:
+    """この PC（WSL）から送った分の (生成中, 順番待ちか読み込み中)。開いたままで使っていない接続は数えない。調べられなければ None"""
+    u = urlparse(base_url)
+    try:
+        r = subprocess.run(["ss", "-Htni", "state", "established", "dst", f"{u.hostname}:{u.port or (443 if u.scheme == 'https' else 80)}"],
+                           capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode:
+        return None
+    run = wait = 0
+    for line in r.stdout.splitlines():
+        v = {k: int(n) for k, n in re.findall(r"(bytes_sent|lastsnd|lastrcv):(\d+)", line)}
+        if v.get("bytes_sent", 0) < 2000:   # 接続の見出しの行と、状況を聞くだけの短い問い合わせ
+            continue
+        snd, rcv = v.get("lastsnd", 0), v.get("lastrcv")   # 最後に送った・受け取ったのが何ミリ秒前か
+        if rcv is not None and rcv < 2000:
+            run += 1
+        elif rcv is None or snd < rcv or rcv < 17000:   # 生成が始まるまでは、約15秒ごとに短い合図だけが届く
+            wait += 1
+    return run, wait
+
+
+def local_load() -> dict:
+    """ローカルモデルのサーバーの空き（llama.cpp 互換の /slots と /metrics）。設定や対応が無ければ total は 0、つながらなければ error"""
+    global _local_load_cache
+    cfg = local_model()
+    if not cfg:
+        return {"model": "", "total": 0, "busy": 0, "waiting": 0}
+    with _local_load_lock:
+        until, url, cached = _local_load_cache
+        if time.time() < until and url == cfg["baseUrl"]:
+            return cached
+        out = {"model": cfg["model"], "total": 0, "busy": 0, "waiting": 0, "mine": None}
+        mine = local_load_mine(cfg["baseUrl"])   # 下の問い合わせの接続が混ざらないように、先に数える
+        try:
+            with urllib.request.urlopen(cfg["baseUrl"] + "/slots", timeout=3) as r:
+                slots = json.loads(r.read())
+            out["total"] = len(slots)
+            out["busy"] = sum(bool(s.get("is_processing")) for s in slots)
+            with urllib.request.urlopen(cfg["baseUrl"] + "/metrics", timeout=3) as r:
+                m = re.search(r"^\S*requests_deferred (\d+)", r.read().decode("utf-8", "replace"), re.M)
+            out["waiting"] = int(m.group(1)) if m else 0
+            if mine is not None:   # 順番待ちがいる間は、自分の生成前の分を先に順番待ちとみなす
+                out["mine"] = min(mine[0] + max(0, mine[1] - out["waiting"]), out["busy"])
+        except (OSError, ValueError, TypeError, AttributeError) as e:
+            if not out["total"]:   # /slots が取れていれば、待ちの数だけ分からない状態として出す
+                out["error"] = type(e).__name__
+        _local_load_cache = (time.time() + LOCAL_LOAD_TTL, cfg["baseUrl"], out)
+        return out
+
+
+_compact_cache: list = [None, 0]   # [settings.json の mtime, autoCompactWindow]
+
+
+def auto_compact_window() -> int:
+    """settings.json の autoCompactWindow（無ければ 0）。会話の行ごとに呼ばれるので mtime で覚えておく"""
+    p = HOME / ".claude" / "settings.json"
+    try:
+        mt = p.stat().st_mtime
+        if _compact_cache[0] != mt:
+            v = json.loads(p.read_text(encoding="utf-8")).get("autoCompactWindow")
+            _compact_cache[:] = [mt, v if isinstance(v, int) and v > 0 else 0]
+    except (OSError, ValueError, AttributeError):
+        return 0
+    return _compact_cache[1]
+
+
+def ctx_window(model: str) -> int:
+    """コンテキスト表示の上限。モデルの窓と、自動で圧縮される位置（autoCompactWindow）の小さいほう"""
+    cfg = local_model()
+    if cfg and model == cfg["model"]:
+        # ADE は CLAUDE_CODE_AUTO_COMPACT_WINDOW を contextWindow に合わせて起動する（child_env）
+        return cfg["contextWindow"] or 0
+    win = 200_000 if "haiku" in model else 1_000_000
+    acw = auto_compact_window()
+    return min(win, acw) if acw else win
+
+
+def args_model(args: list[str]) -> str:
+    return args[args.index("--model") + 1] if "--model" in args[:-1] else ""
+
+
+def child_env(local: bool = False) -> dict:
     env = {k: v for k, v in os.environ.items() if k not in CHILD_ENV_DROP}
     env["PATH"] = f"{HOME}/.local/bin:" + env.get("PATH", "")
+    env["CLAUDE_ADE"] = "1"   # zukai.py がこれを見てブラウザを開かず、ADE の図解の枠に出す印を残す
+    cfg = local_model() if local else None
+    if cfg:
+        # この会話の claude だけ社内のモデルサーバーへ向ける（Anthropic の認証・裏のモデルも同じサーバーに寄せる）
+        env.pop("ANTHROPIC_API_KEY", None)
+        env["ANTHROPIC_BASE_URL"] = cfg["baseUrl"]
+        env["ANTHROPIC_AUTH_TOKEN"] = cfg["apiKey"] or "local"
+        for k in ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                  "ANTHROPIC_SMALL_FAST_MODEL"):
+            env[k] = cfg["model"]
+        if cfg["contextWindow"]:
+            # 未知のモデルは 1M 窓として扱われ、settings.json の autoCompactWindow（40万）も効くので、実際の窓に合わせる
+            env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(cfg["contextWindow"])
     return env
 
 
@@ -764,6 +1130,7 @@ class Run:
         self.key = self.sid = key
         self.cwd = cwd
         self.forked_to = ""
+        self.local = is_local(args_model(args))   # ローカルモデルのサーバーへ向けて起動したか（途中では切り替えられない）
         self.want_model = model      # 画面で選んだもの（"" は Claude の設定に従う）
         self.want_effort = effort
         self.model = model           # 実際のモデル名（init で分かる）
@@ -781,6 +1148,10 @@ class Run:
         self.close_when_done = False
         self.resume_queue = False    # 止めたあとも待ちの指示を続けて送る（Esc で中断したとき）
         self.injected: list[tuple[float, str]] = []   # 返答中に直接渡した指示（時刻, 文）。claude がいつ読んだかは分からない
+        self.rewinding = False       # 巻き戻しの制御要求の返事を待っている（その間は送らせない）
+        # 裏で動いているタスク（run_in_background のエージェント・Bash）の数。返答が終わっても残る。
+        # 残っている間は stdin を閉じても claude は終わらず、タスクが終わると自分で次のターンを始める
+        self.bg_tasks = 0
         self.last_used = time.time()
         self.file_size = -1          # 返答が終わって少し後の会話ファイルの大きさ。外で書き足されたかを見る
         self.prompt: dict | None = None   # claude からの確認待ち（許可・選択式の質問）。画面がカードにして答える
@@ -792,7 +1163,8 @@ class Run:
         self._wdead = False
         self._waits: dict[str, list] = {}
         self.proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, start_new_session=True, env=child_env())
+                                     stderr=subprocess.PIPE, start_new_session=True,
+                                     env=child_env(is_local(args_model(args))))
         own_pids.add(self.proc.pid)
         threading.Thread(target=self._read, daemon=True).start()
         threading.Thread(target=self._read_err, daemon=True).start()
@@ -874,7 +1246,7 @@ class Run:
     def can_inject(self, model: str, effort: str) -> bool:
         """返答中の claude に、待たせず直接渡せるか。モデル・effort が今のままで、止めている最中でないとき"""
         return self.alive and self.state == "running" and not self.stopping \
-            and model == self.want_model and effort == self.want_effort
+            and (not model or model == self.want_model) and effort == self.want_effort
 
     def inject(self, text: str, images: list[dict] | None = None) -> None:
         """返答中の claude の stdin にそのまま書く。claude が作業の合間（ツールの実行が終わった直後など）に読み込んで続ける。
@@ -892,6 +1264,68 @@ class Run:
         """このプロセスのまま送れるか。effort を空（Claude の設定に従う）へ戻すのは途中で切り替えられないので立ち上げ直す。
         モデルの空は「この会話のモデルのまま」（画面の sendModel）で、立ち上げ直しても同じモデルになるので見ない"""
         return bool(effort == self.want_effort or effort)
+
+    def rewind(self, target: str, seen: str | None) -> dict:
+        """会話を target の発言の直前まで戻す（制御要求 rewind_conversation。Claude Code の Esc 2回と同じで、
+        target の発言とその後ろが会話から外れる。ファイルは戻さない）。返答中なら claude に止めさせてから戻す。
+        返事の response（rewound・prefillText・reason）を返す。制御要求そのものが使えない claude なら unsupported"""
+        req: dict = {"subtype": "rewind_conversation", "target_message_uuid": target}
+        if seen:
+            # 画面が見ている最後の行。付けないと、target より後に発言があるだけで stale_target で断られる
+            req["last_seen_user_message_uuid"] = seen
+        path = cs.transcript_path(self.sid)
+        try:
+            size0 = os.path.getsize(path) if path else -1
+        except OSError:
+            size0 = -1
+        was_running = self.state == "running"
+        if was_running:
+            req["interrupt_if_running"] = True
+            self.stopping = True             # 止まった返答は「止めた」で締める（待ちの指示は続けて送らない）
+            self.resume_queue = False
+            self.activity = "止めて巻き戻している"
+            for p in self._clear_prompts():  # 確認待ちには拒否を返しておく（返さないと claude が待ち続ける）
+                self._respond(p["id"], {"behavior": "deny", "message": "ユーザーが巻き戻した", "interrupt": True})
+            self._bump()
+        self.last_used = time.time()
+        res = self.control(req, wait=REWIND_WAIT)
+        if res is None:
+            if was_running and self.state == "running":
+                self.stopping = False
+            return {"error": "claude から返事が無かった"}
+        if res.get("subtype") == "error":
+            if was_running and self.state == "running":
+                self.stopping = False
+            return {"unsupported": True, "error": str(res.get("error") or "")}
+        body = res.get("response") if isinstance(res.get("response"), dict) else {}
+        if body.get("rewound"):
+            end = time.time() + 5             # 止めた返答の締め（result）が返事より後に届くことがある
+            while self.state == "running" and self.alive and time.time() < end:
+                time.sleep(0.05)
+            # 消した返答の表示（止めた・完了など）は残さない。次に送るまで返答していない状態にする
+            self.text = self.partial = self.error = ""
+            self.result = None
+            self.injected = []
+            self.stopping = False
+            self.state = "idle"
+            self._clear_prompts()
+            # 印は返事の約0.1秒後に書かれる。書かれる前に画面が読み直すと、消した発言がまだ出る
+            wait_rewind_mark(path, size0, target)
+            self._note_size_now()             # 巻き戻しの印は自分で書いたもの。「外で書き足された」に数えない
+            threading.Timer(1.5, self._note_size_now).start()
+            self._bump()
+        elif was_running and self.state == "running":
+            self.stopping = False
+        return body
+
+    def _note_size_now(self) -> None:
+        if self.state == "running":
+            return
+        p = cs.transcript_path(self.sid)
+        try:
+            self.file_size = os.path.getsize(p) if p else -1
+        except OSError:
+            self.file_size = -1
 
     def stale(self) -> bool:
         """返答が終わったあと、この画面の外で会話ファイルに書き足されたか"""
@@ -926,6 +1360,7 @@ class Run:
                     print(f"{time.strftime('%F %T')} claude-ade: 読めない行 {type(e).__name__}: {e}", file=sys.stderr)
         code = self.proc.wait()
         self.alive = False
+        self.bg_tasks = 0
         self._wq.put(None)                 # 書き込み係を終わらせる（待ったまま残さない）
         own_pids.discard(self.proc.pid)
         for slot in list(self._waits.values()):
@@ -945,10 +1380,16 @@ class Run:
             elif queues.get(self.sid):
                 queue_notes[self.sid] = "止まったので、待ちの指示は送っていない" if self.state == "stopped" \
                     else "うまくいかなかったので、待ちの指示は送っていない"
+        elif self._wdead and queues.get(self.sid) and run_for(self.sid) is self:
+            # 閉じたあとも裏のタスクで生きていたので、新しいプロセスを立てずに待たせていた分を送る
+            threading.Thread(target=drain, args=(self.sid,), daemon=True).start()
         self._bump()
 
     def _on(self, o: dict) -> None:
         t = o.get("type")
+        if t == "rate_limit_event":
+            usage_from_event(o.get("rate_limit_info") or {})
+            return
         if t == "control_response":
             r = o.get("response") or {}
             slot = self._waits.get(r.get("request_id") or "")
@@ -967,6 +1408,11 @@ class Run:
                 changed = len(self._prompts) != n
             if changed:
                 self._show_prompt()
+            return
+        if t == "system" and o.get("subtype") == "background_tasks_changed":   # 待機中にも届く
+            tasks = o.get("tasks")
+            self.bg_tasks = len(tasks) if isinstance(tasks, list) else 0
+            self._bump()
             return
         if self.state != "running":
             # 待機中に claude が自分で返答を始めた（ほかのセッションからの依頼が届いたなど）
@@ -1112,6 +1558,9 @@ class Run:
         self.stopping = False
         self._bump()
         threading.Timer(2.0, self._note_size, args=(self.ended,)).start()
+        if ok and store.snapshot()["sessions"].get(self.sid, {}).get("title_job") == "pending":
+            store.remember(self.sid, title_job="making")
+            threading.Thread(target=make_title, args=(self.sid,), daemon=True).start()
         if self.close_when_done and not queues.get(self.sid):
             # アーカイブで「終わったら閉じる」。閉じるかは待ちを送り始める前に決める（後で見ると、drain が
             # 最後の待ちを取り出した直後に閉じてしまい、その指示が届かない）。待ちがあれば送り終えてから閉じる
@@ -1171,6 +1620,10 @@ class Run:
         self._wq.put(None)                  # 先に渡した分を書き終えてから閉じる
         self._wdead = True                  # 閉じた後に渡されたものは、今までどおりすぐ失敗にする
 
+    def closing(self) -> bool:
+        """閉じ始めた（stdin を閉じた）。プロセスはまだ生きていても、もう送れない"""
+        return self._wdead
+
     def kill(self) -> None:
         def run() -> None:
             for sig, wait in ((signal.SIGINT, 3), (signal.SIGTERM, 3), (signal.SIGKILL, 0)):
@@ -1190,7 +1643,7 @@ class Run:
         return {"sid": self.sid, "key": self.key, "state": self.state, "activity": self.activity,
                 "partial": self.partial, "error": self.error, "started": self.started, "ended": self.ended,
                 "model": self.model, "forked_to": self.forked_to, "result": self.result, "version": self.version,
-                "alive": self.alive, "prompt": self.prompt, "stopping": self.stopping,
+                "alive": self.alive, "prompt": self.prompt, "stopping": self.stopping, "bg_tasks": self.bg_tasks,
                 "want_model": self.want_model, "want_effort": self.want_effort,
                 "queue": queue_view(self.sid), "queue_note": queue_notes.get(self.sid, "")}
 
@@ -1227,7 +1680,54 @@ def reap_idle() -> None:
         time.sleep(60)
         now = time.time()
         for r in alive_runs():
-            if r.state != "running" and not queues.get(r.sid) and now - r.last_used > IDLE_CLOSE_SEC:
+            if r.state != "running" and not r.bg_tasks and not queues.get(r.sid) and now - r.last_used > IDLE_CLOSE_SEC:
+                r.close()
+
+
+WATCH_SEC = 3.0
+
+
+def foreign_rows(r: "Run") -> bool:
+    """待機中の常駐プロセスが最後に見た大きさより後ろに、発言・返答の行か巻き戻しの印があるか。
+    待機中の claude が自分で書くのは last-prompt・cost-state などの行で、system・attachment の行も後から足すこと
+    がある（away_summary など）ので、user・assistant だけを見る"""
+    p = cs.transcript_path(r.sid)
+    if not p or r.file_size < 0:
+        return False
+    got = read_more(p, r.file_size)
+    if got is None:
+        return True                           # 縮んだ
+    for o in got[0]:
+        if o.get("type") == "last-prompt" and o.get("rewound") is True:
+            return True
+        if o.get("uuid") and not o.get("isSidechain") and o.get("type") in ("user", "assistant"):
+            return True
+    return False
+
+
+def watch_runs() -> None:
+    """ほか（ターミナルの claude --resume・VSCode）でこの会話が開かれた・巻き戻された・書き足されたら、待機中の
+    常駐プロセスを閉じる。残すと古い会話をメモリに持ったまま、別セッションからの依頼などに答えて古い枝へ書き続ける
+    （11/25 に実際に起きた）。次に ADE から送るときは start_send が今の会話ファイルから立ち上げる（ほかで開いていれば分岐）"""
+    while True:
+        time.sleep(WATCH_SEC)
+        # 裏のタスクが残っているプロセスは閉じても終わらない（タスクが終わると自分で続きを始める）。終わるまで閉じない
+        rs = [r for r in alive_runs() if r.state != "running" and not r.rewinding and not r.closing() and not r.bg_tasks]
+        if not rs:
+            continue
+        try:
+            live = cs.collect()["sessions"]
+        except Exception:  # noqa: BLE001  一覧が取れない回は飛ばす
+            continue
+        for r in rs:
+            why = ""
+            if any(x.get("sessionId") == r.sid and x.get("pid") not in own_pids and x.get("pid") not in btw_pids
+                   for x in live):
+                why = "ほかで開かれた"
+            elif r.stale() and foreign_rows(r):
+                why = "外で書き足された・巻き戻された"
+            if why and r.state != "running" and not r.rewinding and r.alive:
+                print(f"{time.strftime('%F %T')} claude-ade: {r.sid[:8]} の常駐プロセスを閉じた（{why}）", file=sys.stderr)
                 r.close()
 
 
@@ -1237,6 +1737,11 @@ def base_args(model: str, effort: str) -> list[str]:
     a = [CLAUDE_BIN, "--output-format", "stream-json", "--verbose", "--input-format", "stream-json",
          "--include-partial-messages", "--permission-prompt-tool", "stdio"]
     if model:
+        if is_local(model):
+            cfg = local_model()
+            if not cfg:
+                raise ApiError(400, f"ローカルモデルの設定がない（{LOCAL_MODEL_FILE} に model と baseUrl を書く）")
+            model = cfg["model"]
         a += ["--model", model]
     if effort:
         a += ["--effort", effort]
@@ -1251,6 +1756,11 @@ class ApiError(Exception):
     def __init__(self, code: int, msg: str):
         super().__init__(msg)
         self.code = code
+
+
+class MustWait(ApiError):
+    """前のプロセスが裏のタスクを抱えて生きているので、いま新しいプロセスを立てられない（立てると同じ会話を
+    2本のプロセスが持ち、両方がタスクの終わりに反応して続きを始める）。送る側は待ちに入れる"""
 
 
 def check_opts(body: dict) -> tuple[str, str, str, list[dict]]:
@@ -1767,6 +2277,16 @@ def new_run(sid: str, args: list[str], cwd: str, model: str, effort: str) -> Run
         raise ApiError(502, f"claude を起動できなかった: {e}")
 
 
+def resume_dir(path: str) -> str:
+    """閉じていた会話を立ち上げ直すフォルダ。会話が始まった場所（そのプロジェクト）を使う。
+    最後の cwd は作業中に cd した先（/mnt/c や ~ など）なので使わない。始まった場所が無ければ最後の cwd、それも無ければホーム"""
+    m = file_meta(path)
+    for c in (m.get("start_cwd"), m.get("cwd")):
+        if c and os.path.isdir(c):
+            return c
+    return str(HOME)
+
+
 def start_send(sid: str, text: str, model: str, effort: str, images: list[dict], keep_close: bool = False) -> str:
     """会話 sid に指示を送り始める。この画面のプロセスが残っていればそこへ送る（VSCode のタブと同じ）。
     無ければ起動する。ほかで開いている会話は分岐させる。戻り値は resume か fork"""
@@ -1774,11 +2294,25 @@ def start_send(sid: str, text: str, model: str, effort: str, images: list[dict],
     if not path:
         raise ApiError(404, "会話ファイルが見つからない")
     r = run_for(sid)
-    mine = r if r and r.alive and r.sid == sid and r.state != "running" else None
+    if r and r.alive and r.closing():
+        raise MustWait(409, "前のプロセスが裏の作業を終えるのを待っている。終わったら送る")
+    mine = r if r and r.alive and not r.closing() and r.sid == sid and r.state != "running" else None
     others = others_holding(sid)
-    if mine and (others or mine.stale() or not mine.same_opts(effort)):
-        # ほかで開かれた・外で書き足された・effort を Claude の既定に戻す → このプロセスの記憶は使わず読み直す
+    # 自分が書いた行（裏のタスクの通知など）で伸びただけなら読み直さない。見るのはほかが書いた発言・返答だけ（watch_runs と同じ）
+    outside = bool(mine and (others or (mine.stale() and foreign_rows(mine))))
+    # effort を既定に戻すだけなら、裏のタスクが残っている間は今の effort のまま送る（立ち上げ直しは次に送るとき）
+    # ローカルモデルと Anthropic のモデルの行き来は、接続先（環境変数）が違うので立ち上げ直す
+    cross = bool(mine and model and is_local(model) != mine.local)
+    if mine and (outside or cross or (not mine.bg_tasks and not mine.same_opts(effort))):
+        # ほかで開かれた・外で書き足された・effort を Claude の既定に戻す・接続先を変える → このプロセスの記憶は使わず読み直す
+        if mine.bg_tasks:
+            raise MustWait(409, "この会話がほかでも開かれたか書き足されていて、裏の作業（コマンドやエージェント）も残っている。終わったら送る")
         mine.close()
+        end = time.time() + 3
+        while mine.alive and time.time() < end:
+            time.sleep(0.1)
+        if mine.alive:
+            raise MustWait(409, "前のプロセスが終わるのを待っている。終わったら送る")
         mine = None
     if mine:
         mine.send(text, model, effort, images, keep_close)
@@ -1788,11 +2322,13 @@ def start_send(sid: str, text: str, model: str, effort: str, images: list[dict],
         if any(x.get("status") == "busy" for x in others):
             raise ApiError(409, "VSCode かターミナルで作業中。終わってから送って")
         mode = "fork"
-    cwd = (others[0] if others else {}).get("cwd") or (r.cwd if r else "") or file_meta(path).get("cwd") or str(HOME)
+    cwd = (others[0] if others else {}).get("cwd") or (r.cwd if r else "") or resume_dir(path)
     if not os.path.isdir(cwd):
-        cwd = str(HOME)
+        cwd = resume_dir(path)
     # 「Claude の設定に従う」でも、続きはその会話で使っていたモデルで起動する（ほかの会話の /model に引きずられない）
     args = base_args(model or session_model(path), effort) + ["--resume", sid] + (["--fork-session"] if mode == "fork" else [])
+    if mode == "resume":
+        args += resume_at_args(sid, path)     # ADE で --resume-session-at の形で巻き戻した直後
     run = new_run(sid, args, cwd, model, effort)
     with runs_lock:
         runs[sid] = run
@@ -1840,6 +2376,8 @@ def api_send(body: dict) -> dict:
         return {"ok": True, "mode": "attach"}
     with queue_lock:
         r = run_for(sid)
+        if r and r.rewinding:
+            raise ApiError(409, "巻き戻している最中。少し待って")
         if r and r.state == "running":
             # 返答中でも、待ちが無くて設定が同じなら claude にそのまま渡す（作業の合間に読み込まれる）。
             # 分岐した返答なら分岐先の会話に続ける
@@ -1847,18 +2385,29 @@ def api_send(body: dict) -> dict:
                 r.inject(text, images)
                 return {"ok": True, "mode": "inject"}
             # それ以外（モデル・effort を変えた・止めている最中・先に待ちがある）は返答が終わってから順に送る
-            key = r.sid
-            q = queues.setdefault(key, [])
-            if len(q) >= MAX_QUEUE:
-                raise ApiError(409, f"待ちは{MAX_QUEUE}件まで")
-            if sum(len(im["data"]) for it in q for im in it["images"]) + sum(len(im["data"]) for im in images) > MAX_QUEUE_IMAGES:
-                raise ApiError(409, "待ちの画像が多すぎる。先に流れるのを待って")
-            q.append({"id": uuid.uuid4().hex[:12], "text": text, "model": model, "effort": effort, "images": images})
-            queue_notes.pop(key, None)
-            queue_changed(key)
-            return {"ok": True, "queued": True, "queue": queue_view(key)}
-        mode = start_send(sid, text, model, effort, images)
+            return enqueue(r.sid, text, model, effort, images)
+        try:
+            mode = start_send(sid, text, model, effort, images)
+        except MustWait as e:
+            # 前のプロセスが終わる（または裏のタスクが終わって返答を締める）と drain が送る
+            return enqueue(r.sid if r else sid, text, model, effort, images, note=str(e))
     return {"ok": True, "mode": mode}
+
+
+def enqueue(key: str, text: str, model: str, effort: str, images: list[dict], note: str = "") -> dict:
+    """待ちの末尾に足す。queue_lock の中で呼ぶ"""
+    q = queues.setdefault(key, [])
+    if len(q) >= MAX_QUEUE:
+        raise ApiError(409, f"待ちは{MAX_QUEUE}件まで")
+    if sum(len(im["data"]) for it in q for im in it["images"]) + sum(len(im["data"]) for im in images) > MAX_QUEUE_IMAGES:
+        raise ApiError(409, "待ちの画像が多すぎる。先に流れるのを待って")
+    q.append({"id": uuid.uuid4().hex[:12], "text": text, "model": model, "effort": effort, "images": images})
+    if note:
+        queue_notes[key] = note
+    else:
+        queue_notes.pop(key, None)
+    queue_changed(key)
+    return {"ok": True, "queued": True, "queue": queue_view(key)}
 
 
 def api_queue(body: dict) -> dict:
@@ -1893,19 +2442,172 @@ def api_queue(body: dict) -> dict:
 
 def api_new(body: dict) -> dict:
     text, model, effort, images = check_opts(body)
-    cwd = os.path.realpath(os.path.expanduser(str(body.get("cwd") or "").strip() or default_folder()))
+    cwd = os.path.realpath(os.path.expanduser(wsl_path(str(body.get("cwd") or "")) or default_folder()))
     if not os.path.isdir(cwd):
         raise ApiError(400, f"フォルダが無い: {cwd}")
     name = str(body.get("name") or "").strip()[:80]
     sid = str(uuid.uuid4())
     args = base_args(model, effort) + ["--session-id", sid] + (["--name", name] if name else [])
     run = new_run(sid, args, cwd, model, effort)
-    store.remember(sid, cwd=cwd, name=name or None, created_by="ade")
+    store.remember(sid, cwd=cwd, name=name or None, created_by="ade",
+                   title_job=None if (name or is_local(model)) else "pending")   # ローカルの会話は題名のために Anthropic へ送らない
     store.touch_folder(cwd)
     with runs_lock:
         runs[sid] = run
     run.send(text, model, effort, images)
     return {"ok": True, "sid": sid}
+
+
+# ---------------------------------------------------------------- 会話の題名（haiku）
+# Claude Code の自動の題名（ai-title）は、ADE のような stream-json の起動では作られない。一覧の名前が1発目の指示の文面に
+# なるので、ADE で始めた会話は最初の返答が終わったところで haiku に題名を付けさせる（state.json の ai_name）。
+# 会話ファイルには書かない。表示は ADE で付けた名前・/rename・Claude Code の題名が先で、ai_name はその次
+
+TITLE_MODEL = "haiku"
+TITLE_TIMEOUT = 90
+TITLE_PROMPT = ("次の会話のやりとりを読んで、会話の題名を日本語で1つ付けて。何についての会話かが分かる20字前後の名詞句にする。"
+                "話し言葉をそのまま使わない。「です」「ます」で終えない。かぎかっこ・句点・記号・前置き・説明は付けない。題名だけを1行で返す。")
+_title_busy: set[str] = set()
+
+
+def log(msg: str) -> None:
+    print(f"{time.strftime('%F %T')} claude-ade: {msg}", file=sys.stderr)
+
+
+_title_lock = threading.Lock()
+
+
+def first_exchange(path: str, limit: int = 1500) -> tuple[str, str]:
+    """会話の最初の指示と、それへの最初の返答の文（どちらも limit 文字まで）"""
+    u, a = "", ""
+    try:
+        with open(path, "rb") as f:
+            for n, line in enumerate(f):
+                if n > 4000 or (u and a):
+                    break
+                if b'"user"' not in line and b'"assistant"' not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(o, dict) or o.get("isMeta") or o.get("isSidechain"):
+                    continue
+                c = (o.get("message") or {}).get("content")
+                if o.get("type") == "user" and not u:
+                    texts = [c] if isinstance(c, str) else [b.get("text") or "" for b in c or [] if isinstance(b, dict) and b.get("type") == "text"]
+                    kind, t = user_text("\n".join(texts))
+                    if kind == "user":
+                        u = t[:limit]
+                elif o.get("type") == "assistant" and u and not a and isinstance(c, list):
+                    a = "\n".join(b.get("text") or "" for b in c if isinstance(b, dict) and b.get("type") == "text").strip()[:limit]
+    except OSError:
+        pass
+    return u, a
+
+
+def user_prompts(path: str, each: int = 120, budget: int = 4000) -> list[str]:
+    """会話の中のユーザーの指示（ツールの結果・メタは除く）を、each 文字ずつ。多ければ間引いて budget 文字に収める"""
+    out = []
+    try:
+        with open(path, "rb") as f:
+            for line in f:
+                if b'"type":"user"' not in line or b'"tool_result"' in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(o, dict) or o.get("isMeta") or o.get("isSidechain"):
+                    continue
+                c = (o.get("message") or {}).get("content")
+                texts = [c] if isinstance(c, str) else [b.get("text") or "" for b in c or [] if isinstance(b, dict) and b.get("type") == "text"]
+                kind, t = user_text("\n".join(texts))
+                if kind == "user" and t:
+                    out.append(" ".join(t.split())[:each])
+    except OSError:
+        pass
+    n = max(1, budget // (each + 4))
+    if len(out) > n:                          # 均等に間引く（最初と最後は残る）
+        out = [out[round(i * (len(out) - 1) / (n - 1))] for i in range(n)] if n > 1 else out[-1:]
+    return out
+
+
+def _clean_title(t: str) -> str:
+    t = (t or "").strip().splitlines()[0].strip() if (t or "").strip() else ""
+    t = re.sub(r"^(題名|タイトル)\s*[:：]\s*", "", t).strip(" \t「」『』\"'`*#。")
+    return t[:60]
+
+
+def make_title(sid: str, whole: bool = False, as_name: bool | None = None) -> None:
+    """haiku に題名を付けさせる。whole なら会話の中のユーザーの指示も渡す（作り直し用）。
+    as_name なら ADE の名前（一番優先）、そうでなければ ai_name（一番下の候補）に入れる。既定は whole と同じ"""
+    if as_name is None:
+        as_name = whole
+    with _title_lock:
+        if sid in _title_busy:
+            return
+        _title_busy.add(sid)
+    try:
+        path = cs.transcript_path(sid)
+        if not path:
+            return
+        u, a = first_exchange(path)
+        if not u:
+            return
+        body = f"{TITLE_PROMPT}\n\n# 最初の指示\n{u}\n\n# 最初の返答\n{a}"
+        if whole:
+            # 新しい側の抜粋だと、直近の作業に引っ張られて全体の題名にならない（試験で「題名づくりの試験を実行中です」になった）。
+            # 会話の中のユーザーの指示を並べて、全体の流れを渡す
+            ps = "\n".join(f"- {x}" for x in user_prompts(path))
+            body += f"\n\n# この会話でのユーザーの指示（古い順。題名はこの全体に合わせる）\n{ps}"
+        # btw と同じく、MCP・スキル・設定（フックと CLAUDE.md）・自動メモリを外す（外さないと1回5万トークンほど乗る）
+        args = [CLAUDE_BIN, "-p", "--output-format", "json", "--no-session-persistence", "--tools", "",
+                "--strict-mcp-config", "--disable-slash-commands", "--setting-sources", "", "--model", TITLE_MODEL]
+        env = {**child_env(), "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+        proc = subprocess.Popen(args, cwd=str(STATE_DIR), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=env, text=True, encoding="utf-8")
+        btw_pids.add(proc.pid)               # 一覧に出さない
+        try:
+            out, err = proc.communicate(body, timeout=TITLE_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            log(f"{sid[:8]} の題名: 時間切れ")
+            return
+        finally:
+            btw_pids.discard(proc.pid)
+        try:
+            o = json.loads(out or "{}")
+        except ValueError:
+            log(f"{sid[:8]} の題名: 返事が読めない（{(err or '')[-200:]}）")
+            return
+        title = _clean_title(str(o.get("result") or "")) if not o.get("is_error") else ""
+        us = o.get("usage") or {}
+        log(f"{sid[:8]} の題名: {title or '（作れなかった）'}（入力 {us.get('input_tokens', 0)}"
+            f"+キャッシュ {us.get('cache_read_input_tokens', 0) + us.get('cache_creation_input_tokens', 0)}・出力 {us.get('output_tokens', 0)}"
+            f"・{o.get('total_cost_usd', 0)} ドル）")
+        if title:
+            # 作り直しは本人が頼んだものなので、ADE で付けた名前（一番優先される）として入れる。自動のときは一番下の候補
+            store.remember(sid, **({"name": title} if as_name else {"ai_name": title}))
+    finally:
+        store.remember(sid, title_job="")
+        with _title_lock:
+            _title_busy.discard(sid)
+        global _sess_cache
+        _sess_cache = (0.0, {})
+        notify()
+
+
+def api_retitle(body: dict) -> dict:
+    sid = str(body.get("sid") or "")
+    if not UUID_RE.match(sid):
+        raise ApiError(400, "sid がおかしい")
+    if not cs.transcript_path(sid):
+        raise ApiError(404, "会話ファイルが見つからない")
+    # auto: まとめて付け直すとき。中身は作り直しと同じだが、ai_name に入れる（あとで付けた名前や Claude Code の題名が勝つ）
+    threading.Thread(target=make_title, args=(sid, True, not body.get("auto")), daemon=True).start()
+    return {"ok": True}
 
 
 BTW_TIMEOUT = 120
@@ -2349,6 +3051,168 @@ def api_stop(body: dict) -> dict:
     return {"ok": True, "resume": resume and bool(queues.get(r.sid)), "injected": len(r.recent_injected())}
 
 
+REWIND_WAIT = 30.0
+REWIND_REFUSED = {
+    "target_not_found": "その発言には戻せない（会話を圧縮するより前の発言か、もう今の会話に無い）",
+    "stale_target": "画面に出ていない新しい発言がある。開き直してからもう一度",
+    "unseen_later_turn": "画面に出ていない新しい発言がある。開き直してからもう一度",
+    "turn_running": "返答中で戻せなかった。止めてからもう一度",
+    "target_splits_tool_call": "その位置ではツールの呼び出しの途中になるので戻せない",
+    "poll_tool_result_target": "その位置ではツールの呼び出しの途中になるので戻せない",
+    "delivered_poll_events_in_range": "その位置では戻せない（あとで届いた知らせを含む）",
+    "persist_failed": "会話ファイルに書けなかった",
+}
+
+
+REWIND_MARK_WAIT = 3.0
+
+
+def wait_rewind_mark(path: str | None, offset: int, target: str, limit: float = REWIND_MARK_WAIT) -> bool:
+    """制御要求で巻き戻したあと、会話ファイルに印（last-prompt の rewound、cutUuid が target）が書かれるまで待つ"""
+    if not path or offset < 0:
+        return False
+    end = time.time() + limit
+    while True:
+        got = read_more(path, offset)
+        if got is None:
+            return False
+        rows, offset = got
+        if any(o.get("type") == "last-prompt" and o.get("rewound") is True and o.get("cutUuid") == target for o in rows):
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(0.05)
+
+
+def rewind_target(objs: list[dict], br: dict, target: str) -> dict:
+    """戻す発言が今の会話のどこにあるか。断るときは ApiError"""
+    i = br["byu"].get(target)
+    if i is None or target not in br["chain"]:
+        raise ApiError(409, "その発言は今の会話に無い（読み直してからもう一度）")
+    if not turn_row(objs[i]):
+        raise ApiError(409, "人が送った発言にだけ戻せる")
+    return objs[i]
+
+
+def rewind_seen(objs: list[dict], br: dict) -> str | None:
+    """今の枝の最後の user / assistant の行（rewind_conversation の last_seen_user_message_uuid に渡す。
+    最後の assistant の行でも通ることを確かめてある）"""
+    for o in reversed(objs):
+        u = o.get("uuid")
+        if u in br["chain"] and o.get("type") in ("user", "assistant"):
+            return u
+    return None
+
+
+def api_rewind(body: dict) -> dict:
+    """会話を、指定した発言の直前まで戻す（Claude Code の Esc 2回と同じ。戻すのは会話だけでファイルは戻さない）。
+    この画面の常駐プロセスがあればそれに、無ければ --resume で起動して、制御要求 rewind_conversation を送る。
+    返答中なら claude に止めさせてから戻す。戻した発言の本文を text で返す（画面が入力欄に戻す）"""
+    sid = str(body.get("sid") or "")
+    target = str(body.get("id") or "")
+    if not UUID_RE.match(sid) or not UUID_RE.match(target):
+        raise ApiError(400, "指定がおかしい")
+    path = cs.transcript_path(sid)
+    if not path:
+        raise ApiError(404, "会話ファイルが見つからない")
+    if bg_holder(sid):
+        raise ApiError(409, "動いている子セッションは巻き戻せない（claude attach して Esc 2回で戻す）")
+    if others_holding(sid):
+        # 2か所で同じ会話を持つと、片方が古い会話のまま書き続ける（巻き戻しを作った理由そのもの）
+        raise ApiError(409, "VSCode かターミナルで開いている会話は、そちらで巻き戻して（Esc 2回）")
+    objs, br = branch_state(path, sid)
+    row = rewind_target(objs, br, target)
+    seen = rewind_seen(objs, br)
+    started = False
+    with queue_lock:
+        r = run_for(sid)
+        if r and r.alive and r.closing():
+            raise ApiError(409, "前のプロセスが裏の作業を終えるのを待っている。終わってから戻して")
+        mine = r if r and r.alive and not r.closing() and r.sid == sid else None
+        if mine and mine.rewinding:
+            raise ApiError(409, "巻き戻している最中")
+        if mine and mine.state != "running" and mine.stale():
+            if mine.bg_tasks:                 # 閉じても終わらず、2本目と同じ会話を持ってしまう
+                raise ApiError(409, "裏でエージェントなどが動いている間は戻せない。終わってから戻して")
+            mine.close()                      # 外で書き足された会話を古いまま持っている。読み直して立ち上げる
+            mine = None
+        if not mine:
+            if cut_hints.get(sid):
+                return rewind_by_resume_at(sid, objs, br, row, None)
+            cwd = (r.cwd if r else "") or resume_dir(path)
+            if not os.path.isdir(cwd):
+                cwd = resume_dir(path)
+            mine = new_run(sid, base_args(session_model(path), "") + ["--resume", sid], cwd, "", "")
+            with runs_lock:
+                runs[sid] = mine
+            store.remember(sid, cwd=cwd)
+            started = True
+        mine.rewinding = True
+    try:
+        res = mine.rewind(target, seen)
+    finally:
+        mine.rewinding = False
+    if res.get("unsupported"):
+        if mine.state == "running":
+            raise ApiError(409, "返答中は戻せない（この claude では）。止めてからもう一度")
+        return rewind_by_resume_at(sid, objs, br, row, mine)
+    if res.get("rewound"):
+        cut_hints.pop(sid, None)
+        cut_bumps[sid] = cut_bumps.get(sid, 0) + 1
+        text = res.get("prefillText")
+        return {"ok": True, "text": text if isinstance(text, str) else prompt_text(row)}
+    if started:
+        mine.close()
+    reason = str(res.get("reason") or "")
+    raise ApiError(409, REWIND_REFUSED.get(reason) or res.get("error") or f"戻せなかった（{reason or '理由不明'}）")
+
+
+def prompt_text(o: dict) -> str:
+    return next((e["text"] for e in parse_obj(o, {}) if e.get("k") == "user"), "")
+
+
+def rewind_by_resume_at(sid: str, objs: list[dict], br: dict, row: dict, run: "Run | None") -> dict:
+    """制御要求が使えない claude 向けの代わり。--resume-session-at は指定した行まで残して開く（その行も残る）ので、
+    消す発言の直前の assistant の行を指定する。開いただけでは会話ファイルに何も残らないため、プロセスは閉じ、
+    切った位置を cut_hints に持って、次の送信で --resume-session-at を付けて起動する"""
+    anchor = None
+    u = _up(row)
+    while u in br["byu"]:
+        o = objs[br["byu"][u]]
+        if o.get("type") == "system" and o.get("subtype") == "compact_boundary":
+            break                             # 圧縮より前の行は読み込まれないので指定できない
+        if o.get("type") == "assistant":
+            anchor = u
+            break
+        u = o.get("parentUuid")
+    if not anchor:
+        raise ApiError(409, "この claude では、最初の発言・圧縮より前の発言には戻せない")
+    if run:
+        if run.state != "running":            # 消した返答の表示（完了など）は残さない
+            run.text = run.partial = run.error = ""
+            run.result = None
+            run.state = "idle"
+            run._bump()
+        run.close()                           # 古い会話を持ったままのプロセスには送らせない
+    cut_hints[sid] = {"leaf": anchor, "cut": row.get("uuid"), "after": br["last"]}
+    cut_bumps[sid] = cut_bumps.get(sid, 0) + 1
+    return {"ok": True, "text": prompt_text(row), "pending": True}
+
+
+def resume_at_args(sid: str, path: str) -> list[str]:
+    """cut_hints の位置がまだ有効なら --resume-session-at を返して消す（次の発言で会話ファイルに残る）"""
+    h = cut_hints.pop(sid, None)
+    if not h:
+        return []
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return []
+    if last_main_uuid(path, size) != h.get("after"):
+        return []                             # 外で書き足された。切った位置はもう使えない
+    return ["--resume-session-at", str(h["leaf"])]
+
+
 def api_rename(body: dict) -> dict:
     sid = str(body.get("sid") or "")
     if not UUID_RE.match(sid):
@@ -2360,9 +3224,13 @@ def api_rename(body: dict) -> dict:
 # ---------------------------------------------------------------- アカウントと使用量（5時間・7日）
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
-USAGE_TTL = 60
+USAGE_TTL = 25       # 使用量の API を呼ぶ最短の間隔（秒）。画面の取り直し（30秒）より短くする。5秒では 429 で断られた
+USAGE_BACKOFF = 120  # 取れなかった後、次に呼ぶまでの秒数（429 で Retry-After があればそちらが長いとき優先）
 _usage_lock = threading.Lock()
 _usage_cache: tuple[float, dict | None] = (0.0, None)
+_usage_seq = 0        # claude の返答から使用量を受け取るたびに増やす。一覧に載せて、画面に取り直しを促す
+_usage_live_at = 0.0  # 最後に claude の返答から受け取った時刻
+USAGE_LIVE_FRESH = 300  # 返答から受け取った値をこの秒数は新しいものとして扱う（API が断っても古い表示にしない）
 
 
 def account_email() -> str:
@@ -2397,9 +3265,11 @@ def api_usage(force: bool = False) -> dict:
     """claude.ai の使用量。トークンは読むだけで、画面にもログにも出さない"""
     global _usage_cache
     with _usage_lock:
-        at, cached = _usage_cache
-        if cached is not None and not force and time.time() - at < USAGE_TTL:
+        until, cached = _usage_cache
+        if cached is not None and not force and time.time() < until:
             return cached
+    backoff = USAGE_BACKOFF
+    t0 = time.time()
     out: dict = {"email": account_email(), "claude_model": claude_default_model(),
                  "claude_effort": claude_default_effort(), "five_hour": None, "seven_day": None}
     try:
@@ -2414,11 +3284,54 @@ def api_usage(force: bool = False) -> dict:
                 v = d.get(k) or {}
                 if v.get("utilization") is not None:
                     out[k] = {"pct": float(v["utilization"]), "resets_at": v.get("resets_at") or ""}
-    except Exception:  # noqa: BLE001  取れないときはバーを空にするだけ
+    except Exception as e:  # noqa: BLE001  取れないときは同じアカウントの前の値を残す
         out["error"] = True
+        try:
+            wait = int((getattr(e, "headers", None) or {}).get("Retry-After") or 0)
+        except (TypeError, ValueError):
+            wait = 0
+        backoff = min(max(USAGE_BACKOFF, wait), 900)
     with _usage_lock:
-        _usage_cache = (time.time(), out)
+        until, cached = _usage_cache     # 呼んでいる間に返答から新しい値が入っていることがあるので取り直す
+        if out.get("error") and cached and cached.get("email") == out["email"]:
+            out["five_hour"], out["seven_day"] = cached.get("five_hour"), cached.get("seven_day")
+            if time.time() - _usage_live_at < USAGE_LIVE_FRESH:
+                out.pop("error", None)   # 返答から受け取ったばかりの値なので古くない
+        elif not out.get("error") and cached and _usage_live_at > t0:
+            # API の値は数秒遅れることがある。呼んでいる間に返答から入った値のほうを残す
+            for k in ("five_hour", "seven_day"):
+                if cached.get(k):
+                    out[k] = cached[k]
+        _usage_cache = (time.time() + (backoff if out.get("error") else USAGE_TTL), out)
     return out
+
+
+def usage_from_event(info: dict) -> None:
+    """claude の stream-json に毎回出る rate_limit_event から使用量を入れる。API を呼ばずに今の値が分かる"""
+    global _usage_cache, _usage_seq, _usage_live_at
+    wins = (info or {}).get("unifiedWindows") or {}
+    got = {}
+    for k in ("five_hour", "seven_day"):
+        v = wins.get(k) or {}
+        if isinstance(v.get("utilization"), (int, float)):
+            at = v.get("resetsAt")
+            iso = datetime.fromtimestamp(at, timezone.utc).isoformat() if isinstance(at, (int, float)) else ""
+            got[k] = {"pct": round(float(v["utilization"]) * 100, 1), "resets_at": iso}
+    if not got:
+        return
+    with _usage_lock:
+        until, cached = _usage_cache
+        out = dict(cached) if cached else {"email": account_email(), "claude_model": claude_default_model(),
+                                            "claude_effort": claude_default_effort(),
+                                            "five_hour": None, "seven_day": None}
+        out.update(got)
+        out.pop("error", None)
+        now = time.time()
+        # API の取り直しは遅らせない（断られて待っている間はそのまま待つ）
+        _usage_cache = (until if cached else now + USAGE_TTL, out)
+        _usage_live_at = now
+        _usage_seq += 1
+    notify()
 
 
 class Login:
@@ -2502,7 +3415,21 @@ def api_login(body: dict) -> dict:
     if not url:
         cur.cancel()
         raise ApiError(500, "ログインの画面を開けなかった")
-    return {"url": url, "manual": cur.manual}
+    return {"url": url, "manual": cur.manual, "opened": open_in_chrome(url)}
+
+
+def open_in_chrome(url: str) -> bool:
+    """動いている Chrome に URL を渡す。Chrome は最後に使っていた窓の新しいタブで開く。
+    claude-ade の窓（--app）から window.open すると、ふだんの窓のタブではなく別の窓になりやすいため。
+    開けなかったら False（画面の側で開く）"""
+    if not re.fullmatch(r"https://[^\s\"<>]+", url) or not os.access(CHROME, os.X_OK):
+        return False
+    try:
+        subprocess.Popen([CHROME, url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError:
+        return False
+    return True
 
 
 def api_login_code(body: dict) -> dict:
@@ -2627,6 +3554,19 @@ def api_restore(body: dict) -> dict:
     return {"ok": True}
 
 
+def wsl_path(raw: str) -> str:
+    """エクスプローラーからコピーした Windows のパスを WSL のパスに直す。
+    C:\\Users\\x → /mnt/c/Users/x、\\\\wsl.localhost\\<distro>\\home\\x（\\\\wsl$ も）→ /home/x。それ以外はそのまま"""
+    s = raw.strip().strip('"')
+    m = re.match(r"^([A-Za-z]):(?:[\\/](.*))?$", s)
+    if m:
+        return f"/mnt/{m.group(1).lower()}/" + (m.group(2) or "").replace("\\", "/")
+    m = re.match(r"^[\\/]{2}wsl(?:\.localhost|\$)[\\/][^\\/]+([\\/].*)?$", s, re.I)
+    if m:
+        return (m.group(1) or "/").replace("\\", "/")
+    return s
+
+
 def default_folder() -> str:
     proj = HOME / "project"
     return str(proj if proj.is_dir() else HOME)
@@ -2663,7 +3603,7 @@ def folders() -> list[str]:
 def api_ls(raw: str) -> dict:
     """新しい会話のフォルダ選び用。raw がフォルダならその中の下のフォルダ、そうでなければ
     一つ上のフォルダの中で名前が raw の最後の部分で始まるものを返す（打ちながら絞れる）"""
-    raw = (raw or "").strip() or default_folder()
+    raw = wsl_path(raw or "") or default_folder()
     p = os.path.expanduser(raw)
     if not os.path.isabs(p):
         p = os.path.join(str(HOME), p)
@@ -2924,6 +3864,80 @@ def job_parents(jobs: list[dict], parents: list[str]) -> dict[str, str]:
 # ---------------------------------------------------------------- 一覧
 
 _sess_lock = threading.Lock()
+# ---------------------------------------------------------------- 最小化したときの小窓（Windows の AdeOverlay.exe）
+# 小窓に出すもの（作業中・確認待ち・未読）は画面が一覧と同じ判定で作って送ってくる。未読は画面の localStorage にしか無いため。
+# 画面からの送信が途絶えたら（ADE を閉じた・Chrome が止めた）、サーバーが持っている状態だけで作り直す（未読は出せない）
+
+OVERLAY_STALE = 150          # 画面からの送信がこれより古ければ使わない（画面は60秒ごとに送り直す）
+OVERLAY_MAX = 60
+OVERLAY_STATES = ("ask", "work", "fresh")
+_overlay_lock = threading.Lock()
+_overlay: dict = {"at": 0.0, "items": []}
+_focus: dict = {"sid": "", "seq": 0, "at": 0.0}   # 小窓で押された会話。sessions に載せ、画面が seq の進みを見て開く
+
+
+def _short(v, n: int = 200) -> str:
+    return str(v or "")[:n]
+
+
+def api_overlay_state(body: dict) -> dict:
+    items = body.get("items")
+    if not isinstance(items, list):
+        raise ApiError(400, "items が無い")
+    out = []
+    for x in items[:OVERLAY_MAX]:
+        if not isinstance(x, dict) or x.get("state") not in OVERLAY_STATES or not UUID_RE.match(str(x.get("sid") or "")):
+            continue
+        out.append({"sid": str(x["sid"]), "state": x["state"], "name": _short(x.get("name")), "project": _short(x.get("project"), 80)})
+    with _overlay_lock:
+        _overlay["at"] = time.time()
+        _overlay["items"] = out
+    return {"ok": True}
+
+
+def _overlay_from_server() -> list[dict]:
+    """画面が送ってこないときの代わり。live の status だけで作る（未読は分からない）。親の会話だけで、子セッション（bg・jobs）は出さない"""
+    pl = sessions_payload()
+    names = pl.get("names") or {}
+    out, seen = [], set()
+
+    def put(sid: str, state: str, name: str, cwd: str) -> None:
+        if not UUID_RE.match(sid or "") or sid in seen:
+            return
+        seen.add(sid)
+        out.append({"sid": sid, "state": state, "name": _short(names.get(sid) or name or sid[:8]),
+                    "project": _short(os.path.basename((cwd or "").rstrip("/")), 80)})
+    job_sids = {j.get("sessionId") for j in pl.get("jobs") or []}
+    for s in pl.get("live") or []:
+        if s.get("kind") == "bg" or s.get("sessionId") in job_sids:
+            continue
+        st = {"waiting": "ask", "busy": "work"}.get(s.get("status") or "")
+        if st:
+            put(s.get("sessionId") or "", st, s.get("title") or s.get("first") or "", s.get("start_cwd") or s.get("cwd") or "")
+    rank = {k: i for i, k in enumerate(OVERLAY_STATES)}
+    return sorted(out, key=lambda x: rank[x["state"]])[:OVERLAY_MAX]
+
+
+def overlay_payload() -> dict:
+    with _overlay_lock:
+        at, items = _overlay["at"], list(_overlay["items"])
+    if time.time() - at <= OVERLAY_STALE:
+        return {"source": "page", "at": at, "items": items}
+    return {"source": "server", "at": time.time(), "items": _overlay_from_server()}
+
+
+def api_overlay_open(body: dict) -> dict:
+    sid = str(body.get("sid") or "")
+    if not UUID_RE.match(sid):
+        raise ApiError(400, "sid がおかしい")
+    with _overlay_lock:
+        _focus["sid"] = sid
+        _focus["seq"] += 1
+        _focus["at"] = time.time()
+        seq = _focus["seq"]
+    return {"ok": True, "seq": seq}
+
+
 _sess_cache: tuple[float, dict] = (0.0, {})
 
 
@@ -2941,7 +3955,7 @@ def sessions_payload() -> dict:
                 s.pop("rss", None)          # 毎回揺れるのに画面では使わない（入れておくと変化なしでも毎回送ることになる）
                 p = cs.transcript_path(s.get("sessionId") or "")
                 m = file_meta(p) if p else {}
-                s["title"] = m.get("custom_title") or m.get("title") or ""
+                s["title"] = m.get("custom_title") or m.get("title") or gui.get(s.get("sessionId") or "", {}).get("ai_name") or ""
                 s["first"] = m.get("first") or ""
                 s["start_cwd"] = m.get("start_cwd") or ""
             recent = recent_sessions({s["sessionId"] for s in live}, gui)
@@ -2962,7 +3976,9 @@ def sessions_payload() -> dict:
               if (r.state == "running" or time.time() - r.ended < 5) and not (r.forked_to and k != r.sid)}
     # この画面が常駐させている claude。一覧では「ほかで開いている」扱いにせず、この画面の会話として出す
     live = [x for x in base["live"] if x.get("pid") not in btw_pids]
-    return {**base, "live": live, "runs": rs, "ade_pids": sorted(own_pids)}
+    with _overlay_lock:
+        focus = dict(_focus)
+    return {**base, "live": live, "runs": rs, "ade_pids": sorted(own_pids), "usage_seq": _usage_seq, "focus": focus}
 
 
 # ---------------------------------------------------------------- HTTP
@@ -2973,11 +3989,11 @@ IMG_N_RE = re.compile(r"[0-9]{1,4}")   # 画像の番号（str.isdigit は「²�
 ZUKAI_DIR = Path(os.environ.get("ZUKAI_OUT") or HOME / "learning" / "zukai")
 ZUKAI_NAME_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z_.\-]{0,150}\.html")
 ZUKAI_TITLE_RE = re.compile(rb"<title>(.*?)</title>", re.S | re.I)
-_zukai_titles: dict[str, tuple[float, str]] = {}   # 名前 -> (更新時刻, 題名)。題名は先頭だけ読んで取る
+_zukai_titles: dict[str, tuple[tuple, str, bool]] = {}   # 名前 -> ((HTML と記録の更新時刻), 題名, ADE から作ったか)。題名は先頭だけ読んで取る
 # 図解の HTML はキットを埋め込んだ inline の script / style で動く。sandbox で別の origin 扱いにして、
-# ADE の cookie や API には触れないようにする（通信も外部読み込みも禁止）
+# ADE の cookie や API には触れないようにする（通信も外部読み込みも禁止）。ADE の図解の枠に埋め込むので frame-ancestors は 'self'
 ZUKAI_CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; "
-             "base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox allow-scripts")
+             "base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts")
 
 
 def zukai_list(limit: int = 60) -> list[dict]:
@@ -2989,9 +4005,14 @@ def zukai_list(limit: int = 60) -> list[dict]:
     out = []
     for e in sorted(ents, key=lambda e: e.stat().st_mtime, reverse=True)[:limit]:
         mt = e.stat().st_mtime
+        mp = ZUKAI_DIR / ".meta" / f"{e.name[:-5]}.json"
+        try:
+            key = (mt, mp.stat().st_mtime)   # 記録は HTML のあとに書かれるので、記録の時刻も見て取り直す
+        except OSError:
+            key = (mt, 0)
         hit = _zukai_titles.get(e.name)
-        if not hit or hit[0] != mt:
-            title = ""
+        if not hit or hit[0] != key:
+            title, ade = "", False
             try:
                 with open(e.path, "rb") as f:
                     m = ZUKAI_TITLE_RE.search(f.read(4096))
@@ -2999,9 +4020,73 @@ def zukai_list(limit: int = 60) -> list[dict]:
                     title = html.unescape(m.group(1).decode("utf-8", "replace")).strip()
             except OSError:
                 pass
-            hit = _zukai_titles[e.name] = (mt, title)
-        out.append({"name": e.name, "title": hit[1] or e.name[:-5], "mtime": int(mt * 1000)})
+            try:   # zukai.py の作成記録（.meta/<名前>.json）の ade。ADE が動かした claude から作った図
+                meta = json.loads(mp.read_bytes())
+                ade = isinstance(meta, dict) and meta.get("ade") is True
+            except (OSError, ValueError):
+                pass
+            hit = _zukai_titles[e.name] = (key, title, ade)
+        out.append({"name": e.name, "title": hit[1] or e.name[:-5], "mtime": int(mt * 1000), "ade": hit[2]})
     return out
+
+
+MUX_SUB_RE = re.compile(r"([0-9a-z]{1,16}):([0-9A-Za-z~_\-]{1,80}):([0-9]{1,15})")
+MUX_MAX = 16
+
+
+class StreamWatch:
+    """1つの会話の流れを見張り、差分（entries）・返答の状態（run）・確認待ちの子の質問（cprompt）を出す。
+    /api/stream は 1 本に 1 つ、/api/mux は 1 本に複数を持つ"""
+
+    def __init__(self, sid: str, offset: int) -> None:
+        self.sid = sid
+        self.offset = offset
+        self.key = ""
+        self.main = bool(UUID_RE.match(sid))
+        self.tip, self.tip_known = None, False          # ファイル順で最後の会話の行（枝の切り替えを見分ける）
+        self.cut_seen = cut_bumps.get(sid, 0)
+        self.run_ver = (None, -1)
+        self.last_cp = 0.0
+        self.cp_sig = "?"
+
+    def step(self, now: float, pay_live: list, emit) -> bool:
+        """差分を emit(イベント名, データ) で出す。読み直しが要る（reset を出した）ときは False"""
+        sid = self.sid
+        p = view_path(sid)
+        if p:
+            got = read_more(p, self.offset)
+            if got is None or cut_bumps.get(sid, 0) != self.cut_seen:
+                emit("reset", {})
+                return False
+            rows, offset2 = got
+            if offset2 != self.offset:
+                if self.main:
+                    # 巻き戻された（ADE・ターミナルの Esc 2回・ほかの画面）。差分では古い枝を消せないので、画面に読み直させる
+                    if not self.tip_known:
+                        self.tip, self.tip_known = last_main_uuid(p, self.offset), True
+                    switched, self.tip = switches_branch(rows, self.tip)
+                    if switched:
+                        emit("reset", {})
+                        return False
+                meta: dict = {} if self.main else {"sub": True}
+                self.offset = offset2
+                emit("entries", {"entries": parse_objs(rows, meta), "offset": self.offset, "meta": meta})
+        r = run_for_view(sid)
+        if r and (id(r), r.version) != self.run_ver:
+            self.run_ver = (id(r), r.version)
+            emit("run", r.brief())
+        if now - self.last_cp >= 1.0:           # 確認待ちの子が何を聞いているか（変わったときだけ流す）
+            self.last_cp = now
+            cp = None
+            hd = next((x for x in (pay_live or []) if x.get("sessionId") == sid and x.get("kind") == "bg"
+                       and x.get("status") == "waiting" and x.get("pid") not in own_pids), None)
+            if hd and not (r and r.prompt):
+                cp = child_prompt(int(hd["pid"]), sid)
+            sig2 = json.dumps(cp, sort_keys=True, ensure_ascii=False) if cp else ""
+            if sig2 != self.cp_sig:
+                self.cp_sig = sig2
+                emit("cprompt", {"prompt": cp})
+        return True
 
 
 def token_ok(v: str) -> bool:
@@ -3046,11 +4131,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("X-Frame-Options", "DENY")
+        # 画面（分割した 2 枠目以降の 1会話モード）と図解は、ADE 自身の枠（同じ origin の iframe）にだけ埋め込める
+        self.send_header("X-Frame-Options", "SAMEORIGIN" if ctype.startswith("text/html") else "DENY")
         if ctype.startswith("text/html") and "Content-Security-Policy" not in (extra or {}):
             self.send_header("Content-Security-Policy",
                              "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
-                             "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+                             "connect-src 'self'; frame-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -3098,8 +4184,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._static(u.path[len("/static/"):])
         if u.path == "/api/sessions":
             return self._json(200, sessions_payload())
+        if u.path == "/api/overlay":
+            return self._json(200, overlay_payload())
         if u.path == "/api/usage":
-            return self._json(200, api_usage(force=q.get("force", [""])[0] == "1"))
+            cfg = local_model()
+            return self._json(200, {**api_usage(force=q.get("force", [""])[0] == "1"),
+                                    "local_model": {"model": cfg["model"], "label": cfg["label"]} if cfg else None})
+        if u.path == "/api/local-model":
+            # 埋め込みの窓（質問の小窓・分割の2枠目）は usage を読まないので、選択肢に足すかどうかだけ別に返す
+            cfg = local_model()
+            return self._json(200, {"local_model": {"model": cfg["model"], "label": cfg["label"]} if cfg else None})
+        if u.path == "/api/local-load":
+            return self._json(200, local_load())
         if u.path == "/api/login":
             return self._json(200, login_status())
         if u.path == "/api/zukai":
@@ -3123,10 +4219,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, timeline.build(sid, p, parse_lines))
             except OSError as e:
                 return self._json(500, {"error": f"会話ファイルを読めない: {e}"})
+        if u.path == "/api/lastturn":
+            # 緑の吹き出しの全文用。一覧の last_user / last_assistant は改行を潰した1行なので、原文（改行・Markdown つき）をここで取る
+            sid = q.get("sid", [""])[0]
+            if not UUID_RE.match(sid):
+                return self._json(400, {"error": "セッション ID がおかしい"})
+            lt = cs.last_turn(sid)
+            return self._json(200, {"user": lt.get("user_md", ""), "assistant": lt.get("assistant_md", "")})
         if u.path == "/api/tasks":
             return self._json(200, tasks_payload(q.get("date", [""])[0]))
         if u.path == "/api/image":
-            return self._image(q.get("sid", [""])[0], q.get("id", [""])[0], q.get("n", ["0"])[0])
+            return self._image(q.get("sid", [""])[0], q.get("id", [""])[0], q.get("n", ["0"])[0], q.get("r", [""])[0] == "1")
         if u.path == "/api/queue-image":
             return self._queue_image(q.get("sid", [""])[0], q.get("id", [""])[0], q.get("n", ["0"])[0])
         if u.path == "/api/btw":
@@ -3141,6 +4244,8 @@ class Handler(BaseHTTPRequestHandler):
             if not re.fullmatch(r"[0-9]{1,15}", off):
                 return self._json(400, {"error": "offset がおかしい"})
             return self._stream(q.get("sid", [""])[0], int(off))
+        if u.path == "/api/mux":
+            return self._mux(q.get("subs", [""])[0])
         return self._json(404, {"error": "無い"})
 
     def _static(self, name: str) -> None:
@@ -3160,14 +4265,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"error": "無い"})
         self._send(200, p.read_bytes(), "text/html; charset=utf-8", {"Content-Security-Policy": ZUKAI_CSP})
 
-    def _image(self, sid: str, uid: str, n: str) -> None:
-        """会話ファイルの中の、ある発言の n 枚目の画像を返す"""
-        if not UUID_RE.match(sid) or not UUID_RE.match(uid) or not IMG_N_RE.fullmatch(n):
+    def _image(self, sid: str, uid: str, n: str, nested: bool = False) -> None:
+        """会話ファイルの中の、ある行の n 枚目の画像を返す（nested: ツールの結果が返した画像。サブエージェントの会話も読む）"""
+        if (not UUID_RE.match(sid) and not SUB_RE.match(sid)) or not UUID_RE.match(uid) or not IMG_N_RE.fullmatch(n):
             return self._json(400, {"error": "指定がおかしい"})
-        p = cs.transcript_path(sid)
+        p = view_path(sid)
         if not p:
             return self._json(404, {"error": "会話ファイルが見つからない"})
-        im = find_image(p, uid, int(n))
+        im = find_image(p, uid, int(n), nested)
         if not im:
             return self._json(404, {"error": "画像が無い"})
         self._send(200, im[1], im[0], {"Cache-Control": "private, max-age=3600"})
@@ -3191,14 +4296,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"entries": [], "offset": 0, "meta": {}, "truncated": False,
                                         "run": r.brief() if r else None})
             return self._json(404, {"error": "会話ファイルが見つからない"})
-        res = load_transcript(p)
+        res = load_transcript(p, sid if UUID_RE.match(sid) else "")
         res["run"] = r.brief() if r else None
         res["path"] = short_path(p)
         self._json(200, res)
 
-    def _stream(self, sid: str, offset: int) -> None:
-        if sid and not UUID_RE.match(sid) and not SUB_RE.match(sid):
-            return self._json(400, {"error": "セッション ID がおかしい"})
+    def _sse_open(self) -> None:
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -3206,15 +4309,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
 
-        def emit(event: str, data) -> None:
-            self.wfile.write(f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8"))
-            self.wfile.flush()
-
-        last_sess = last_beat = last_cp = 0.0
+    def _sse_loop(self, watches: list, emit_one, emit_sess) -> None:
+        """会話の一覧（1.5秒ごと・変わったときだけ）と、見張っている会話それぞれの差分を流し続ける。
+        emit_sess(データ) で一覧を、emit_one(見張り, イベント名, データ) で会話ごとのイベントを書く。
+        見張りが一つも無くなったら（すべて reset した）終わる。ただし最初から無いとき（一覧だけ）は続ける"""
+        last_sess = last_beat = 0.0
         sess_sig = ""
-        cp_sig = "?"
         pay_live: list = []
-        run_ver = (None, -1)
+        had = bool(watches)
         while True:
             now = time.time()
             if now - last_sess >= 1.5:
@@ -3225,33 +4327,12 @@ class Handler(BaseHTTPRequestHandler):
                 sig = json.dumps({k: v for k, v in pay.items() if k != "at"}, ensure_ascii=False, sort_keys=True, default=str)
                 if sig != sess_sig:
                     sess_sig = sig
-                    emit("sessions", pay)
-            if sid:
-                p = view_path(sid)
-                if p:
-                    got = read_more(p, offset)
-                    if got is None:
-                        emit("reset", {})
-                        return
-                    entries, offset2, meta = got
-                    if offset2 != offset:
-                        offset = offset2
-                        emit("entries", {"entries": entries, "offset": offset, "meta": meta})
-                r = run_for_view(sid)
-                if r and (id(r), r.version) != run_ver:
-                    run_ver = (id(r), r.version)
-                    emit("run", r.brief())
-                if now - last_cp >= 1.0:           # 確認待ちの子が何を聞いているか（変わったときだけ流す）
-                    last_cp = now
-                    cp = None
-                    hd = next((x for x in (pay_live or []) if x.get("sessionId") == sid and x.get("kind") == "bg"
-                               and x.get("status") == "waiting" and x.get("pid") not in own_pids), None)
-                    if hd and not (r and r.prompt):
-                        cp = child_prompt(int(hd["pid"]), sid)
-                    sig2 = json.dumps(cp, sort_keys=True, ensure_ascii=False) if cp else ""
-                    if sig2 != cp_sig:
-                        cp_sig = sig2
-                        emit("cprompt", {"prompt": cp})
+                    emit_sess(pay)
+            for w in list(watches):
+                if not w.step(now, pay_live, lambda ev, data, w=w: emit_one(w, ev, data)):
+                    watches.remove(w)
+            if had and not watches:
+                return
             if now - last_beat >= 15:
                 last_beat = now
                 self.wfile.write(b": beat\n\n")
@@ -3263,6 +4344,34 @@ class Handler(BaseHTTPRequestHandler):
             gap = 1.0 / SSE_RATE - (time.time() - now)
             if gap > 0:
                 time.sleep(gap)
+
+    def _emit(self, event: str, data) -> None:
+        self.wfile.write(f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8"))
+        self.wfile.flush()
+
+    def _stream(self, sid: str, offset: int) -> None:
+        if sid and not UUID_RE.match(sid) and not SUB_RE.match(sid):
+            return self._json(400, {"error": "セッション ID がおかしい"})
+        self._sse_open()
+        watches = [StreamWatch(sid, offset)] if sid else []
+        self._sse_loop(watches, lambda w, ev, data: self._emit(ev, data), lambda pay: self._emit("sessions", pay))
+
+    def _mux(self, raw: str) -> None:
+        """分割した 2 枠目以降の会話をまとめて 1 本で流す（panes.js）。Chrome は同じホストへの同時接続が 6 本までで、
+        枠ごとに /api/stream を張ると枠が増えたときに API の要求が詰まるため。
+        subs は「鍵:会話 ID:offset」をカンマでつないだもの。会話ごとのイベントは {"k": 鍵, "d": 中身} で送る"""
+        watches = []
+        for part in (raw or "").split(","):
+            m = MUX_SUB_RE.fullmatch(part)
+            if not m or not (UUID_RE.match(m[2]) or SUB_RE.match(m[2])):
+                return self._json(400, {"error": "subs がおかしい"})
+            w = StreamWatch(m[2], int(m[3]))
+            w.key = m[1]
+            watches.append(w)
+        if not watches or len(watches) > MUX_MAX:
+            return self._json(400, {"error": "subs がおかしい"})
+        self._sse_open()
+        self._sse_loop(watches, lambda w, ev, data: self._emit(ev, {"k": w.key, "d": data}), lambda pay: self._emit("sessions", {"d": pay}))
 
     # -- POST
     def do_POST(self) -> None:  # noqa: N802
@@ -3303,7 +4412,11 @@ class Handler(BaseHTTPRequestHandler):
                      "/api/login/cancel": api_login_cancel, "/api/archive": api_archive,
                      "/api/delete": api_delete, "/api/restore": api_restore,
                      "/api/queue": api_queue, "/api/btw": api_btw, "/api/btw/close": api_btw_close,
-                     "/api/answer": api_answer, "/api/task-state": api_task_state}.get(urlparse(self.path).path)
+                     "/api/answer": api_answer, "/api/task-state": api_task_state,
+                     "/api/task-url-add": api_task_url_add, "/api/task-url-remove": api_task_url_remove,
+                     "/api/rewind": api_rewind,
+                     "/api/overlay-state": api_overlay_state, "/api/overlay-open": api_overlay_open,
+                     "/api/retitle": api_retitle}.get(urlparse(self.path).path)
             if not route:
                 return self._json(404, {"error": "無い"})
             res = route(body)
@@ -3333,6 +4446,20 @@ def tasks_payload(date: str) -> dict:
 def api_task_state(body: dict) -> dict:
     try:
         return tasks.set_state(str(body.get("date") or ""), str(body.get("id") or ""), str(body.get("state") or ""))
+    except tasks.TaskError as e:
+        raise ApiError(400, str(e))
+
+
+def api_task_url_add(body: dict) -> dict:
+    try:
+        return tasks.add_url(str(body.get("date") or ""), str(body.get("id") or ""), str(body.get("url") or ""))
+    except tasks.TaskError as e:
+        raise ApiError(400, str(e))
+
+
+def api_task_url_remove(body: dict) -> dict:
+    try:
+        return tasks.remove_url(str(body.get("date") or ""), str(body.get("id") or ""), str(body.get("url") or ""))
     except tasks.TaskError as e:
         raise ApiError(400, str(e))
 
@@ -3372,6 +4499,7 @@ def main() -> int:
         threading.Thread(target=srv.shutdown, daemon=True).start()
 
     threading.Thread(target=reap_idle, daemon=True).start()
+    threading.Thread(target=watch_runs, daemon=True).start()
     threading.Thread(target=reap_btw, daemon=True).start()
     signal.signal(signal.SIGTERM, bye)
     signal.signal(signal.SIGINT, bye)

@@ -1,0 +1,57 @@
+/* 進捗管理表の進捗（progress.js）。ホバーのポップアップで使う。色は app.css の変数 */
+.pg { background: var(--widget); border-radius: 10px; padding: 10px 12px; font-size: 12.5px; line-height: 1.55; }
+.pg-top { display: flex; align-items: baseline; gap: 8px; }
+.pg-no { flex: none; font-family: var(--mono); font-size: 11.5px; color: var(--accent); font-weight: 700; }
+.pg-name { flex: 1; min-width: 0; color: var(--strong); font-weight: 600; font-size: 13.5px; overflow-wrap: anywhere; }
+.pg-chip { flex: none; font-size: 11px; padding: 0 7px; border-radius: 99px; background: var(--badge-bg); color: var(--badge-text); }
+.pg-n { flex: none; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.pg-bar { height: 7px; border-radius: 4px; background: var(--border); margin: 7px 0 4px; overflow: hidden; }
+.pg-bar.thin { height: 4px; margin: 4px 0 5px; }
+.pg-bar > span { display: block; height: 100%; background: var(--accent); border-radius: 4px; }
+
+.pg-detail { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--border); }
+.pg-sec { margin: 10px 0 4px; font-size: 11px; font-weight: 600; color: var(--muted); }
+
+/* 全体像（フェーズごと） */
+.pg-ph > summary { display: flex; align-items: center; gap: 7px; padding: 3px 0; cursor: pointer; list-style: none; }
+.pg-ph > summary::-webkit-details-marker { display: none; }
+.pg-ph > summary::after { content: "▸"; flex: none; font-size: 10px; color: var(--faint); }
+.pg-ph[open] > summary::after { content: "▾"; }
+.pg-ph-s { flex: none; width: 1.1em; text-align: center; color: var(--faint); }
+.pg-ph-name { flex: 1; min-width: 0; font-weight: 500; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pg-ph.doing .pg-ph-name { font-weight: 600; color: var(--strong); }
+.pg-ph-n { flex: none; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.pg-ph-bar { flex: none; width: 54px; height: 5px; border-radius: 3px; background: var(--border); overflow: hidden; }
+.pg-ph-bar > span { display: block; height: 100%; background: var(--accent); }
+.pg-ph.done .pg-ph-s { color: var(--green); }
+.pg-ph.done .pg-ph-name { color: var(--muted); font-weight: 500; }
+.pg-ph.doing .pg-ph-s, .pg-ph.part .pg-ph-s { color: var(--accent); }
+.pg-ph-body { margin: 1px 0 6px 0.55em; padding-left: 9px; border-left: 1px solid var(--border); }
+
+/* 作業の行（番号は小さく、作業名を主に） */
+.pg-row { display: flex; gap: 6px; align-items: baseline; padding: 1px 0; font-size: 12px; }
+.pg-row-s { flex: none; width: 1em; text-align: center; color: var(--faint); font-size: 9px; }
+.pg-row-what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pg-row-owner { flex: none; font-size: 10.5px; color: var(--muted); background: var(--badge-bg); border-radius: 4px; padding: 0 5px; }
+.pg-row.done .pg-row-s { color: var(--green); }
+.pg-row.done .pg-row-what { color: var(--muted); }
+.pg-row.doing .pg-row-s { color: var(--accent); }
+.pg-row.doing .pg-row-what { color: var(--strong); }
+.pg-row.skip { opacity: .6; }
+
+/* 子セッションの進捗 */
+.pg-kid { margin: 0 0 8px; }
+.pg-kid-top { display: flex; align-items: baseline; gap: 8px; }
+.pg-kid-name { flex: 1; min-width: 0; font-weight: 600; color: var(--strong); overflow-wrap: anywhere; }
+.pg-kid-pct { flex: none; min-width: 2.7em; text-align: right; font-size: 12px; font-weight: 700; color: var(--accent); }
+
+/* 作業ログ */
+
+.tl-pop .pg { margin-bottom: 12px; }
+
+/* 作業中の印。サイドバーの作業中の点（.dot.work）と同じ大きさ・色 */
+.pg-row.doing .pg-row-s, .pg-ph.doing .pg-ph-s { display: inline-flex; align-items: center; justify-content: center; align-self: center; }
+.pg-row.doing .pg-row-s::before, .pg-ph.doing .pg-ph-s::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+/* 途中まで済んで今は手が止まっているフェーズ: 中央に穴のあるオレンジの輪 */
+.pg-ph.part .pg-ph-s { display: inline-flex; align-items: center; justify-content: center; align-self: center; }
+.pg-ph.part .pg-ph-s::before { content: ""; width: 8px; height: 8px; box-sizing: border-box; border-radius: 50%; border: 2px solid var(--accent); }

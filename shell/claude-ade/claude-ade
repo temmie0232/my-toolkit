@@ -6,6 +6,9 @@
 #   claude-ade status     動いているか
 #   claude-ade url        開く URL を出すだけ（窓は開かない）
 # 環境変数: CLAUDE_ADE_PORT（既定 47800）・CLAUDE_ADE_DIR（既定 ~/.cache/claude-ade）・CLAUDE_ADE_CHROME
+#           CLAUDE_ADE_PROFILE（Chrome のプロファイルのフォルダ名。例: "Profile 1"。未指定なら ~/.config/claude-ade/chrome-profile の1行目）
+#   Todo などは開いた Chrome プロファイルの localStorage に入るので、プロファイルを固定しないと
+#   最後に触った別プロファイルで開いて中身が空に見える。
 set -euo pipefail
 
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
@@ -14,6 +17,7 @@ DIR=${CLAUDE_ADE_DIR:-$HOME/.cache/claude-ade}
 INFO=$DIR/server.json
 LOG=$DIR/server.log
 CHROME=${CLAUDE_ADE_CHROME:-"/mnt/c/Program Files/Google/Chrome/Application/chrome.exe"}
+PROFILE=${CLAUDE_ADE_PROFILE:-$(head -n1 "$HOME/.config/claude-ade/chrome-profile" 2>/dev/null || true)}
 
 field() { [[ -f $INFO ]] && python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get(sys.argv[2],""))' "$INFO" "$1" 2>/dev/null; }
 
@@ -63,7 +67,9 @@ url() { echo "http://127.0.0.1:$(field port)/?t=$(field token)"; }
 
 open_window() {
   if [[ -x $CHROME ]]; then
-    "$CHROME" --app="$(url)" >/dev/null 2>&1 &
+    local args=(--app="$(url)")
+    [[ -n $PROFILE ]] && args=(--profile-directory="$PROFILE" "${args[@]}")
+    "$CHROME" "${args[@]}" >/dev/null 2>&1 &
     disown || true
   else
     echo "Chrome が見つからない（$CHROME）。次の URL を開いて:"

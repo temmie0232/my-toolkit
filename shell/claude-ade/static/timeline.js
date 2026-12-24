@@ -68,22 +68,11 @@ function tlStatusChip(status) {
   return `<span class="tl-chip idle">止まっている</span>`;
 }
 
-function tlTaskHTML(t) {
-  if (!t) return "";
-  const o = t.overall || {};
-  const prog = t.total ? `${t.done} / ${t.total} 済` : (o["進捗"] || "");
-  const phase = o["フェーズ"] || "";
-  const nowRow = (o["今"] && !o["今"].includes("{{") ? o["今"] : "") || (t.doing || []).map((r) => `${r.id} ${r.what}`).join(" / ");
-  const pct = t.total ? Math.round((t.done / t.total) * 100) : 0;
-  const logs = (t.log || []).slice().reverse().map((l) =>
-    `<li><span class="tl-log-time">${esc(l.time)}</span>${l.row ? `<span class="tl-log-row">${esc(l.row)}</span>` : ""}<span class="tl-log-title">${esc(l.title)}</span></li>`).join("");
-  return `<section class="tl-task" title="${esc(t.dir)}">
-    <div class="tl-task-head"><span class="tl-task-no">${esc(t.no || "タスク")}</span><span class="tl-task-name">${esc(t.name)}</span>${t.archived ? `<span class="tl-chip idle">完了</span>` : ""}</div>
-    ${t.total ? `<div class="tl-bar" aria-hidden="true"><span data-pct="${pct}"></span></div>` : ""}
-    <div class="tl-task-meta">${[phase && `フェーズ ${esc(phase)}`, prog && esc(prog)].filter(Boolean).join("<span class=\"tl-sep\">·</span>")}</div>
-    ${nowRow ? `<div class="tl-task-now"><span class="tl-k">今の行</span>${esc(nowRow)}</div>` : ""}
-    ${logs ? `<div class="tl-k tl-log-k">作業ログ（新しい順）</div><ul class="tl-log">${logs}</ul>` : ""}
-  </section>`;
+// 進捗の枠（progress.js）。親の表に加え、表を持つ子セッションの表・子とサブエージェントの状況もまとめる
+function tlPgModel(sid, info, data) {
+  const kids = data.pgKids || ((S.items && S.items.get(sid)) ? pgKids(S.items.get(sid)).slice(0, PG_KIDS_MAX) : []);
+  if (!data.task && !kids.some((k) => k.task)) return null;
+  return { task: data.task, kids, name: info.name };
 }
 
 // 1段 = 右の吹き出し（指示）＋左の吹き出し（返答の要点。編集したファイル・使ったスキルは吹き出しの下に小さく）
@@ -144,8 +133,7 @@ function tlNowHTML(now, status) {
   return `${bubble}<div class="tl-now${working ? " live" : ""}${ask ? " ask" : ""}"><span class="tl-now-dot" aria-hidden="true"></span><span class="tl-now-k">${label}</span>${when ? `<span class="tl-time">${esc(when)}</span>` : ""}</div>`;
 }
 
-function tlRender(sid, info, data) {
-  const el = tlEl();
+function tlRender(sid, info, data, el = tlEl()) {   // el を渡すと、ポップアップではなくその要素に描く（タイムラインの枠。panes.js）
   const head = `<div class="tl-head"><span class="tl-name">${esc(info.name || "会話")}</span>${tlStatusChip(info.status)}</div>`;
   if (!data) {
     el.innerHTML = `${head}<div class="tl-empty">読み込み中…</div>`;
@@ -161,10 +149,11 @@ function tlRender(sid, info, data) {
   const body = steps.length || data.now
     ? `<div class="tl-chat">${older ? `<div class="tl-older">前に ${older} 件</div>` : ""}${steps.map((s) => tlStepHTML(s, whoOf)).join("")}${tlNowHTML(data.now, info.status)}</div>`
     : `<div class="tl-empty">まだ指示がない</div>`;
-  el.innerHTML = `${head}${tlTaskHTML(data.task)}${body}`;
-  // インラインの style 属性は CSP で弾かれるので、幅は CSSOM で入れる
-  for (const b of el.querySelectorAll(".tl-bar > span[data-pct]")) b.style.width = `${b.dataset.pct}%`;
-  el.scrollTop = el.scrollHeight;   // 「今」が見えるように一番下から
+  el.innerHTML = `${head}<div class="pg-slot"></div>${body}`;
+  const pg = tlPgModel(sid, info, data);
+  const slot = el.querySelector(".pg-slot");
+  if (pg) slot.replaceWith(pgBlock(pg)); else slot.remove();
+  el.scrollTop = pg ? 0 : el.scrollHeight;   // 進捗があれば先頭から（名前・割合・バー）。無ければ「今」が見えるように一番下から
 }
 
 function tlRowFor(sid) {
@@ -210,6 +199,11 @@ async function tlShow(row, sid) {
   if (my !== TL.seq || TL.sid !== sid || el.hidden) return;
   tlRender(sid, tlRowInfo(tlRowFor(sid) || row, sid), data);
   tlPlace();
+  if (data.error) return;
+  // 子セッション・サブエージェントの進捗を取って、表を持つ子がいれば描き直す
+  data.pgKids = await pgLoadKids(sid);
+  if (my !== TL.seq || TL.sid !== sid || el.hidden) return;
+  if (data.pgKids.some((k) => k.task)) { tlRender(sid, tlRowInfo(tlRowFor(sid) || row, sid), data); tlPlace(); }
 }
 
 function tlHide() {

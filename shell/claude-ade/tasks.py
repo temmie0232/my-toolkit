@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
+from urllib.parse import urlparse
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "task-board"))
@@ -28,6 +29,9 @@ TODO_DIR = tb.TODO_DIR
 LINK_DAYS = 3                      # この日数より前に動いた会話は、書いたフォルダからの紐づけを探さない（読む量を抑える）
 STATES = ["未着手", "進行中", "保留", "相談中", "完了"]   # task-intake の状態更新モードの5つ
 GROUP_ORDER = ["doing", "stale", "wait", "todo", "done"]
+URL_MAX = 2000                     # 1件の長さの上限
+URL_LIMIT = 10                     # 1タスクに付けられる数
+_url_line_re = re.compile(r"^- URL[:：][ \t]*(.*?)[ \t]*$", re.M)
 _write_lock = threading.Lock()
 _date_re = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -91,6 +95,7 @@ def load(date: str, sessions: list[tuple[str, str, float, str]], parse_lines) ->
     if not p:
         return {"date": date or "", "file": "", "tasks": [], "anken": [], "states": STATES}
     tasks = [tb.enrich(t) for t in tb.parse_todo(p)]
+    todo_text = p.read_text(encoding="utf-8")
     links = _links(sessions, parse_lines)
     cwd_of = {sid: cwd for sid, _p, _u, cwd in sessions if cwd}
     upd_of = {sid: u for sid, _p, u, _c in sessions}
@@ -122,6 +127,7 @@ def load(date: str, sessions: list[tuple[str, str, float, str]], parse_lines) ->
                           or work_cwd(folder, t["anken"] if t["anken"] != "その他" else "")),
             "total": t["total"], "done": t["done"], "now": now_row,
             "log": [{"time": x.get("time", ""), "row": x.get("rows", ""), "title": timeline._line1(x.get("title", ""), 70)} for x in (t.get("log") or [])[-2:]],
+            "urls": _urls_in_todo(todo_text, t["id"]),
             "sessions": sids, "mtime": t.get("mtime"), "age": t.get("age"),
         })
     out.sort(key=lambda x: (GROUP_ORDER.index(x["group"]) if x["group"] in GROUP_ORDER else 9, -(x["mtime"] or 0), -x["num"]))
@@ -131,6 +137,31 @@ def load(date: str, sessions: list[tuple[str, str, float, str]], parse_lines) ->
             anken[x["anken"]] = anken.get(x["anken"], 0) + 1
     return {"date": p.stem, "file": _short(p), "tasks": out,
             "anken": sorted(anken.items(), key=lambda kv: -kv[1]), "states": STATES}
+
+
+def _urls_in_todo(text: str, tid: str) -> list[str]:
+    """TODO の「- URL: <https://…>」の行（1行1件）を、書いてある順に返す"""
+    try:
+        a, b = _block_span(text, tid)
+    except TaskError:
+        return []
+    out: list[str] = []
+    for m in _url_line_re.finditer(text[a:b]):
+        u = m.group(1)
+        if u and u not in out and _valid_url(u):
+            out.append(u)
+    return out
+
+
+def _valid_url(u: str) -> bool:
+    """http / https だけ。空白・制御文字を含むものは、1行1件の書式が崩れるので受けない"""
+    if not u or len(u) > URL_MAX or re.search(r"[\s\x00-\x1f\x7f]", u):
+        return False
+    try:
+        x = urlparse(u)
+    except ValueError:
+        return False
+    return x.scheme in ("http", "https") and bool(x.hostname)
 
 
 # --- 書く -------------------------------------------------------------------
@@ -217,3 +248,54 @@ def set_state(date: str, tid: str, state: str) -> dict:
             logged = False
     return {"ok": True, "id": tid, "old": old, "state": f"{state}（{hm} ADE で変更）", "logged": logged,
             "archive_hint": state == "完了" and bool(folder) and "/work/archive/" not in str(folder)}
+
+
+def _edit_urls(date: str, tid: str, fn) -> list[str]:
+    """TODO のタスクの URL の行を書き換える。fn(今の一覧) → 新しい一覧。書いたあとの一覧を返す"""
+    if not re.fullmatch(r"T\d{1,5}", tid or ""):
+        raise TaskError("タスク番号がおかしい")
+    p = todo_file(date)
+    if not p:
+        raise TaskError("TODO のファイルが無い")
+    with _write_lock:
+        text = p.read_text(encoding="utf-8")
+        a, b = _block_span(text, tid)
+        block = text[a:b]
+        cur = _urls_in_todo(text, tid)
+        new = fn(list(cur))
+        if new == cur:
+            return cur
+        lines = block.split("\n")
+        # 外すのは URL として読める行だけ。本人が別の書き方で書いた「- URL:」の行は触らない
+        keep = [ln for ln in lines if not ((m := _url_line_re.match(ln)) and _valid_url(m.group(1)))]
+        # 置き場所は「状態:」の行の次（task-intake が必ず書く行）。無ければ見出しの直後の項目の最後
+        at = next((i for i, ln in enumerate(keep) if re.match(r"^- 状態[:：]", ln)), None)
+        if at is None:
+            raise TaskError(f"{tid} に「状態:」の行が無い")
+        keep[at + 1:at + 1] = [f"- URL: {u}" for u in new]
+        _atomic_write(p, text[:a] + "\n".join(keep) + text[b:])
+    return new
+
+
+def add_url(date: str, tid: str, url: str) -> dict:
+    url = (url or "").strip()
+    if not _valid_url(url):
+        raise TaskError("URL は空白なしの http:// か https:// で始まるものだけ（2000文字まで）")
+
+    def fn(cur: list[str]) -> list[str]:
+        if url in cur:
+            raise TaskError("その URL はもう付いている")
+        if len(cur) >= URL_LIMIT:
+            raise TaskError(f"URL は1タスクに{URL_LIMIT}件まで")
+        return cur + [url]
+    return {"ok": True, "id": tid, "urls": _edit_urls(date, tid, fn)}
+
+
+def remove_url(date: str, tid: str, url: str) -> dict:
+    url = (url or "").strip()
+
+    def fn(cur: list[str]) -> list[str]:
+        if url not in cur:
+            raise TaskError("その URL はもう無い")
+        return [u for u in cur if u != url]
+    return {"ok": True, "id": tid, "urls": _edit_urls(date, tid, fn)}

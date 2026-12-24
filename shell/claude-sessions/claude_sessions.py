@@ -102,6 +102,28 @@ def _clean(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+def _clean_md(s: str, limit: int = 6000) -> str:
+    """全文表示用。改行と Markdown の記号は残し、システムのタグだけ落とす"""
+    s = re.sub(r"<[a-z-]+>.*?</[a-z-]+>", "", s, flags=re.S)
+    s = re.sub(r"\n{3,}", "\n\n", s.replace("\r\n", "\n")).strip()
+    return s if len(s) <= limit else s[:limit] + "…"
+
+
+_ADE_PREFIXES = ("[進捗]", "[図解]", "[分担")
+
+
+def strip_ade_prefix(raw: str) -> str:
+    """claude-ade が入力欄のボタン（進捗・図解・分担）で発言の先頭に足した前置き（空行までの段落）を外す。
+    外したあとに本文が残らないときは、そのまま返す"""
+    s = raw.lstrip()
+    while s.startswith(_ADE_PREFIXES):
+        head, sep, rest = s.partition("\n\n")
+        if not sep or not rest.strip():
+            return raw
+        s = rest.lstrip()
+    return s
+
+
 def last_turn(sid: str) -> dict:
     """transcript の末尾から、最後の指示（人）と最後の返答（Claude）の1行目を取る。mtime が変わったときだけ読む"""
     p = transcript_path(sid)
@@ -132,15 +154,27 @@ def last_turn(sid: str) -> dict:
             continue
         t = o.get("type")
         if t == "assistant" and "assistant" not in res:
-            txt = _clean(_text_of(o.get("message", {})))
+            raw = _text_of(o.get("message", {}))
+            txt = _clean(raw)
             if txt:
                 res["assistant"] = txt
+                res["assistant_md"] = _clean_md(raw)
         elif t == "user" and "user" not in res and not o.get("isMeta"):
             raw = _text_of(o.get("message", {}))
             if raw and not raw.lstrip().startswith(("<", "Caveat:")):
-                txt = _clean(raw)
+                txt = _clean(strip_ade_prefix(raw))
                 if txt:
                     res["user"] = txt
+                    res["user_md"] = _clean_md(strip_ade_prefix(raw))
+        elif t == "attachment" and "user" not in res:
+            # 返答の途中で送った発言は user の行ではなく queued_command として残る（ほかのセッションからの依頼は「<」始まりなので除く）
+            a = o.get("attachment")
+            raw = a.get("prompt") if isinstance(a, dict) and a.get("type") == "queued_command" else None
+            if isinstance(raw, str) and raw and not raw.lstrip().startswith(("<", "Caveat:")):
+                txt = _clean(strip_ade_prefix(raw))
+                if txt:
+                    res["user"] = txt
+                    res["user_md"] = _clean_md(strip_ade_prefix(raw))
     _tail_cache[p] = (mt, res)
     return res
 

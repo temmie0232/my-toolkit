@@ -8,7 +8,7 @@
   background: var(--badge-bg); border: 0; border-radius: 99px;
 }
 .tdl-chip:hover { color: var(--strong); background: var(--active); }
-.tdl-chip:focus-visible, .tdl-start:focus-visible, .tdl-open:focus-visible, .tdl-unlink:focus-visible {
+.tdl-chip:focus-visible, .tdl-start:focus-visible, .tdl-open:focus-visible {
   outline: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 55%, transparent);
 }
 .tdl-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -18,28 +18,22 @@
 .todo-item.done .tdl-chip { opacity: .6; }
 
 /* メモの吹き出しの下 */
-.tdl-note { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); font-size: 12px; display: flex; flex-direction: column; gap: 4px; }
+.tdl-note { margin-top: 10px; padding-top: 12px; border-top: 1px solid var(--border); font-size: 12px; display: flex; flex-direction: column; gap: 8px; }
 .tdl-start {
-  align-self: flex-start; display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
-  font: inherit; font-size: 12px; color: var(--strong); padding: 4px 10px; border-radius: 7px;
-  background: var(--accent-weak); border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  display: flex; align-items: center; justify-content: center; gap: 7px; width: 100%; cursor: pointer;
+  font: inherit; font-size: 13px; font-weight: 600; color: #fff; padding: 9px 14px; border-radius: 10px;
+  background: var(--accent); border: 0; box-shadow: 0 1px 2px rgba(0, 0, 0, .12);
+  transition: background .15s, box-shadow .15s, transform .05s;
 }
-.tdl-start:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); }
-.tdl-start svg { color: var(--accent); }
-.tdl-start.sub { font-size: 11.5px; padding: 2px 8px; }
-.tdl-hint { color: var(--faint); font-size: 11px; line-height: 1.45; }
-.tdl-sess { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.tdl-start:hover { background: var(--accent-hover); box-shadow: 0 2px 6px color-mix(in srgb, var(--accent) 35%, transparent); }
+.tdl-start:active { transform: translateY(1px); }
+.tdl-start svg { color: currentColor; }
 .tdl-open {
-  min-width: 0; flex: 1; text-align: left; cursor: pointer; font: inherit; font-weight: 500; color: var(--strong);
-  background: none; border: 0; padding: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; cursor: pointer; text-align: left;
+  font: inherit; font-size: 13px; font-weight: 500; color: var(--strong);
+  background: var(--widget); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px;
 }
-.tdl-open:hover { text-decoration: underline; }
-.tdl-word { flex: none; font-size: 11px; color: var(--muted); }
-.tdl-task { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tdl-no { font-family: var(--mono); font-size: 11px; font-weight: 600; color: var(--accent); margin-right: 6px; }
-.tdl-prog { margin-left: 6px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.tdl-now { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tdl-k { font-size: 11px; color: var(--faint); margin-right: 5px; }
-.tdl-acts { display: flex; align-items: center; gap: 8px; margin-top: 2px; }
-.tdl-unlink { font: inherit; font-size: 11px; color: var(--faint); background: none; border: 0; padding: 2px 4px; cursor: pointer; border-radius: 5px; }
-.tdl-unlink:hover { color: var(--red); background: var(--hover); }
+.tdl-open:hover { background: var(--hover); border-color: var(--input-border); }
+.tdl-open-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tdl-open-go { flex: none; display: inline-flex; color: var(--faint); }
+.tdl-open:hover .tdl-open-go { color: var(--muted); }

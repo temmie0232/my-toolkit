@@ -1,0 +1,123 @@
+/* メイン画面の分割（panes.js）。色は app.css の変数を使う */
+
+/* 枠。#main の中に絶対位置で置き、left・top・width・height（panes.js が % で入れる）を動かして伸び縮みさせる */
+.pane {
+  position: absolute; left: 0; top: 0; width: 100%; height: 100%; box-sizing: border-box; min-width: 0;
+  display: flex; flex-direction: column; overflow: hidden; background: var(--bg);
+  transition: left .34s cubic-bezier(.2, .9, .25, 1), top .34s cubic-bezier(.2, .9, .25, 1),
+              width .34s cubic-bezier(.2, .9, .25, 1), height .34s cubic-bezier(.2, .9, .25, 1);
+}
+body.resizing .pane, .pane.pn-noanim, #main.pn-init .pane { transition: none; }
+.pane.closing { pointer-events: none; z-index: 0; }
+.pane-main > #chat { flex: 1; height: auto; }
+#main > .side-open { z-index: 9; }
+
+/* 選んでいる枠（2 枠以上のときだけ）。上の細い線 */
+#main.multi .pane.focused::before {
+  content: ""; position: absolute; z-index: 8; top: 0; left: 0; right: 0; height: 2px;
+  background: color-mix(in srgb, var(--accent) 70%, transparent); pointer-events: none;
+}
+
+/* もう出している会話を選んだとき、その枠を一瞬光らせる */
+.pane.pn-flash::after {
+  content: ""; position: absolute; inset: 0; z-index: 9; pointer-events: none;
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 75%, transparent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  animation: pn-flash .9s ease forwards;
+}
+@keyframes pn-flash { 0%, 35% { opacity: 1; } to { opacity: 0; } }
+
+/* 枠の境目（つかむところ）。線は枠の border で引き、ここは 7px の透明な帯。位置と長さは panes.js が % で入れる */
+/* 枠の境目。ふだんは線を出さず透明。近づくと真ん中につまみ（丸い棒）が出て、つかむと境目に沿って細い線が出る */
+.pn-div { position: absolute; z-index: 8; }
+.pn-div.v { width: 9px; margin-left: -4px; cursor: col-resize; }
+.pn-div.h { height: 9px; margin-top: -4px; cursor: row-resize; }   /* left・width は panes.js が入れる */
+.pn-div::before, .pn-div::after { content: ""; position: absolute; pointer-events: none; opacity: 0; transition: opacity .15s .05s, background .15s; }
+.pn-div::after { border-radius: 99px; background: var(--input-border); box-shadow: 0 0 0 2px var(--bg); }
+.pn-div.v::after { top: 50%; left: 2.5px; width: 4px; height: 44px; transform: translateY(-50%); }
+.pn-div.h::after { left: 50%; top: 2.5px; height: 4px; width: 44px; transform: translateX(-50%); }
+.pn-div::before { background: color-mix(in srgb, var(--focus) 45%, transparent); }
+.pn-div.v::before { top: 0; bottom: 0; left: 4px; width: 1px; }
+.pn-div.h::before { left: 0; right: 0; top: 4px; height: 1px; }
+.pn-div:hover::after { opacity: 1; }
+.pn-div:active::after { opacity: 1; background: var(--focus); }
+.pn-div:active::before { opacity: 1; }
+body.resizing.rows, body.resizing.rows * { cursor: row-resize !important; }
+body.resizing iframe { pointer-events: none; }   /* iframe の上でもドラッグが途切れないように */
+
+/* サイドバーの会話をドラッグしているとき。落とす先（枠全体か、左右の半分）を薄く塗る */
+body.pn-dragging iframe { pointer-events: none; }
+/* サイドバーの横に出る吹き出し（終わったときのひとこと・ホバーの流れ）が枠に重なっていても、落とせるようにする */
+body.pn-dragging .dn-pop { pointer-events: none; }
+body.pn-dragging #tl-pop { pointer-events: none; opacity: 0; }
+#pn-drop {
+  position: absolute; z-index: 20; pointer-events: none; box-sizing: border-box; opacity: 0;
+  border-radius: 8px; border: 2px solid color-mix(in srgb, var(--accent) 60%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  transition: left .12s ease, top .12s ease, width .12s ease, height .12s ease, opacity .12s ease;
+}
+#pn-drop.on { opacity: 1; }
+#pn-drop.pn-noanim { transition: none; }
+
+/* 閉じるボタン（2 枠以上のときだけ、どの枠にも出す）。会話の枠ではヘッダーの右端に重ねる */
+.pn-x { position: absolute; z-index: 7; top: 13px; right: 12px; }
+.pn-head .pn-x { position: static; }
+#main:not(.multi) .pn-x { display: none; }
+#main.multi .pane-main #head { padding-right: 56px; }
+.pane[hidden] { display: none; }
+.pn-frame { flex: 1; width: 100%; min-height: 0; border: 0; display: block; background: var(--bg); }
+
+/* 図解・タイムラインの枠の見出し */
+.pn-head { flex: none; display: flex; align-items: center; gap: 4px; min-height: 56px; padding: 8px 12px 8px 20px; box-sizing: border-box; }
+.pn-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; color: var(--strong); }
+.pn-head [hidden] { display: none; }
+
+/* 図解の枠 */
+.zp-body { position: relative; flex: 1; min-height: 0; margin: 0 12px 12px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: #fff; }
+.zp-frame { display: block; width: 100%; height: 100%; border: 0; background: #fff; }
+.zp-frame[hidden] { display: none; }
+.zp-frame { transform-origin: 0 0; }
+.zp-zoom { display: inline-flex; align-items: center; gap: 0; margin-right: 2px; }
+.zp-zoom .icon-btn { width: 26px; height: 26px; font-size: 16px; line-height: 1; }
+.zp-zoom .icon-btn:disabled { opacity: .35; cursor: default; }
+.zp-zoom-v { min-width: 44px; height: 26px; padding: 0 4px; border: 0; border-radius: 7px; background: transparent; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.zp-zoom-v:hover { background: var(--hover); color: var(--strong); }
+.zp-wait { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 6px; padding: 24px; text-align: center; background: var(--bg); }
+.zp-wait[hidden] { display: none; }
+.zp-spin { font-size: 30px; line-height: 1; color: var(--accent); animation: zp-spin 2.4s linear infinite; margin-bottom: 8px; }
+@keyframes zp-spin { to { transform: rotate(360deg); } }
+.zp-wait-t { font-size: 14px; font-weight: 600; color: var(--strong); }
+.zp-wait-s { font-size: 12px; color: var(--faint); }
+
+/* タイムラインの枠（中身は timeline.js の tlRender。ポップアップと同じ部品） */
+.pn-tl { flex: 1; min-height: 0; overflow-y: auto; padding: 0 20px 16px; font-size: 12.5px; line-height: 1.5; }
+
+/* 空きの枠 */
+.pn-empty { flex: 1; display: grid; place-items: center; padding: 24px; }
+.pn-empty-inner { text-align: center; }
+.pn-empty-t { color: var(--muted); font-size: 13px; margin-bottom: 14px; }
+.pn-empty-b { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
+
+/* サイドバーで、2 枠目以降に開いている会話の行 */
+#list .item.in-pane:not(.active) { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+
+/* 1会話モード（2 枠目以降の iframe の中）。サイドバーと、親の画面が持つボタンを隠す */
+.embed #side, .embed #btn-side-open, .embed #zk-btn { display: none !important; }
+.embed #app { grid-template-columns: 1fr !important; }
+.embed #app #head { padding-left: 24px; padding-right: 56px; }
+
+/* 枠の上のつまみ（2 枠以上のとき）。ドラッグで入れ替え・移動 */
+.pn-grip {
+  position: absolute; z-index: 10; width: 56px; height: 14px; margin-left: -28px; cursor: grab; touch-action: none;
+  transition: left .34s cubic-bezier(.2, .9, .25, 1), top .34s cubic-bezier(.2, .9, .25, 1);
+}
+.pn-grip::after {
+  content: ""; position: absolute; left: 12px; right: 12px; top: 5px; height: 4px; border-radius: 2px;
+  background: var(--input-border); opacity: .7; transition: opacity .15s ease, background .15s ease;
+}
+.pn-grip:hover::after { opacity: 1; background: var(--muted); }
+#main:not(.multi) .pn-grip { display: none; }
+body.resizing .pn-grip, #main.pn-init .pn-grip { transition: none; }
+body.pn-moving, body.pn-moving * { cursor: grabbing !important; }
+body.pn-moving .pn-grip::after { opacity: 1; }
+.pane.pn-src { opacity: .45; transition-property: left, top, width, height, opacity; }

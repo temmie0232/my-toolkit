@@ -1,0 +1,29 @@
+<z-title>内部結合: 社員と部署を 部署ID でつなぐ</z-title>
+<z-row gap="110" align="start">
+  <z-table id="emp" name="社員">
+  *社員ID | 氏名 | ^部署ID
+  1 | 佐藤 | 10
+  2 | 鈴木 | 20
+  3 | 高橋 | 30
+  </z-table>
+  <z-table id="dept" name="部署">
+  *部署ID | 部署名
+  10 | 営業
+  20 | 開発
+  </z-table>
+</z-row>
+<z-link id="j1" from="emp:1:部署ID" to="dept:1:部署ID" hide></z-link>
+<z-link id="j2" from="emp:2:部署ID" to="dept:2:部署ID" hide></z-link>
+<z-code>SELECT 氏名, 部署名 FROM 社員 <b>INNER JOIN</b> 部署 <b>ON 社員.部署ID = 部署.部署ID</b></z-code>
+<z-table id="res" name="結果">
+氏名 | 部署名
+佐藤 | 営業
+鈴木 | 開発
+</z-table>
+<z-steps>
+社員の 部署ID（点線の下線＝外部キー）で、部署の 部署ID（下線＝主キー）を探しにいく | hl: emp:部署ID dept:部署ID
+1 行目: 佐藤の 部署ID 10 は部署にある → 結果に出る | hl: emp:1 dept:1 res:1 | flow: j1
+2 行目: 鈴木の 部署ID 20 も部署にある → 結果に出る | hl: emp:2 dept:2 res:2 | flow: j2
+3 行目: 高橋の 部署ID 30 は部署にない → 内部結合では<b>結果に出ない</b> | mark: emp:3
+高橋も出したいなら LEFT JOIN（左の表の行は相手がいなくても残す）にする | hl: emp res
+</z-steps>

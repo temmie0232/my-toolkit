@@ -58,6 +58,7 @@ Claude が `SETUP.md` を読み、スキルのリンク・シェル設定・CLI 
 | `claude/skills/study-material-optimizer/` | 素の Markdown 教材をジャンル別（参考書/問題集/ドリル）に学習最適化するスキル |
 | `claude/skills/tutor/` | 教材を使った対話型の家庭教師スキル（進捗・弱点を永続記録） |
 | `claude/skills/anki/` | 教材・模擬試験から Anki フラッシュカード用 TSV を生成するスキル |
+| `claude/skills/ade-split/` | 依頼をサブエージェント（Agent ツール）かセッション分割（`claude --bg` の子セッションと SendMessage）で分担して進めるスキル。claude-ade の入力欄の「サブ」「分割」ボタンから呼ばれる |
 | `claude/skills/shared/` | スキル共通リソース: 教材 Markdown フォーマット規約（optimizer/tutor/anki の共有契約） |
 | `claude/statusline.py` | Claude Code のステータスライン（`~/.claude/statusline.py` にリンク）。1 行で `ctx / 5h / 7d / モデル別週次リミット` と `モデル・effort・コスト` を白黒表示。Python 標準ライブラリのみ |
 | `shell/vimrc` | Vim 設定（`~/.vimrc` にリンク） |

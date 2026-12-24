@@ -4,10 +4,22 @@
 
 const $ = (s, r = document) => r.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+// 1会話モード（/?embed=1&sid=…）。メイン画面を分割したときの2枠目以降（panes.js）で、ADE 自身を iframe に開く。
+// サイドバーを隠し、使用量などの取り直しを止める。最後に開いた会話・サイドバーの幅など、1枠目の画面の保存値は書き換えない
+const EMBED = new URLSearchParams(location.search).get("embed") === "1";
+if (EMBED) document.documentElement.classList.add("embed");
+// 質問モード（/?embed=1&q=1）。サイドバーの「質問」ボタンで開く小窓（qwin.js）の中身。開くたびに ~/question で新しい会話を始める。
+// 親の枠の仕組み（panes.js）には載らないので、会話は自分で SSE を張る。下書き・前回のフォルダなど、メイン画面の保存値は触らない
+const QMODE = EMBED && new URLSearchParams(location.search).get("q") === "1";
+const Q_FOLDER = "~/question";
+if (QMODE) document.documentElement.classList.add("qmode");
+const LS_MAIN_ONLY = new Set(["sel", "sideOpen", "sideW", "panes"]);
 const LS = {
   get(k, d) { try { const v = localStorage.getItem("ade:" + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { try { localStorage.setItem("ade:" + k, JSON.stringify(v)); } catch { /* 保存できなくても動く */ } },
+  set(k, v) { if (EMBED && LS_MAIN_ONLY.has(k)) return; try { localStorage.setItem("ade:" + k, JSON.stringify(v)); } catch { /* 保存できなくても動く */ } },
 };
+// 1会話モードから、枠を並べている親の画面へ知らせる（panes.js が受ける）
+function toParent(msg) { if (EMBED && parent !== window) parent.postMessage({ ade: 1, ...msg }, location.origin); }
 
 const S = {
   data: null,          // /api/sessions の中身
@@ -62,7 +74,7 @@ function short(p) {
   if (!p) return "";
   return S.home && (p === S.home || p.startsWith(S.home + "/")) ? "~" + p.slice(S.home.length) : p;
 }
-// 状態の色は3つだけ: オレンジ＝作業中（返答中・確認待ちも含む）、緑＝終わっていて未読、グレー＝終わっていて既読
+// 状態の色は3つだけ: オレンジ＝作業中（返答中・確認待ちも含む）、緑＝終わっていて未読、グレー＝終わっていて既読（サブエージェントは緑にならない）
 const WORKING = new Set(["busy", "run", "waiting"]);
 const JOB_WORKING = new Set(["working", "running", "blocked"]);
 // 一覧の Active は今の作業の中心だけ。作業中・確認待ち・返答中のもの、または最後の動きからこの時間以内のもの。それ以外は Archive
@@ -173,13 +185,35 @@ async function loadUsage(force = false) {
     const u = await api(`/api/usage${force ? "?force=1" : ""}`);
     renderMeter($("#m-5h"), "5時間", u.five_hour);
     renderMeter($("#m-7d"), "7日", u.seven_day);
+    document.querySelectorAll("#m-5h, #m-7d").forEach((m) => m.classList.toggle("stale", !!u.error));
     S.claudeModel = u.claude_model || "";
     S.claudeEffort = u.claude_effort || "";
+    S.localModel = u.local_model || null;
+    syncLocalOption();
     const b = $("#btn-account");
     $("#acc-email").textContent = u.email || "";
     b.classList.toggle("has-email", !!u.email);
     b.setAttribute("aria-label", u.email ? `アカウントを切り替える（今: ${u.email}）` : "アカウントを切り替える");
   } catch { /* 取れないときは前の表示のまま */ }
+}
+
+// ローカルモデルのサーバーの空き。設定が無い・サーバーが対応していないときは行ごと出さない
+async function loadLocalLoad() {
+  const el = $("#m-local");
+  let d;
+  try { d = await api("/api/local-load"); } catch { return; }   // 取れないときは前の表示のまま（古い server.py なら出ないまま）
+  if (d.error && !el.hidden) { el.classList.add("stale"); el.setAttribute("aria-label", `${d.model}: つながらない`); return; }
+  el.hidden = !d.total;
+  if (el.hidden) return;
+  const full = d.busy >= d.total, mine = d.mine ?? d.busy;   // mine: この PC の分。左から自分・ほかの人の順に塗る
+  el.classList.remove("stale");
+  el.classList.toggle("warn", full && !d.waiting);
+  el.classList.toggle("crit", d.waiting > 0);
+  el.querySelector(".m-l").textContent = d.model;
+  el.querySelector(".m-slots").innerHTML = Array.from({ length: d.total }, (_, i) => `<i class="${i < mine ? "on" : i < d.busy ? "on other" : ""}"></i>`).join("");
+  el.querySelector(".m-v").textContent = `${d.busy}/${d.total}`;
+  el.querySelector(".m-reset").textContent = d.waiting ? `/ 待ち${d.waiting}` : "";
+  el.setAttribute("aria-label", `${d.model} ${d.total}枠中${d.busy}枠を使用中${d.mine == null ? "" : `（自分${d.mine}・ほかの人${d.busy - d.mine}）`}${d.waiting ? `・待ち${d.waiting}件` : ""}`);
 }
 
 let loginTimer = 0;
@@ -190,9 +224,8 @@ function loginMsg(text, { busy = false, err = false } = {}) {
 }
 
 async function startLogin() {
-  // ポップアップを止められないよう、押した瞬間に窓だけ開けておいて後から行き先を入れる
-  const w = window.open("about:blank", "_blank");
-  if (w) w.opener = null;
+  // ログインの画面はサーバーが Chrome に渡して、今使っている窓の新しいタブで開く（opened）。
+  // 渡せなかったときだけここで開く（押してから時間がたつとポップアップを止められることがある）
   S.loginManual = "";
   $("#lg-code-row").hidden = true;
   $("#lg-code").value = "";
@@ -203,12 +236,11 @@ async function startLogin() {
     const r = await api("/api/login", {});
     S.loginManual = r.manual || "";
     $("#lg-manual").hidden = !S.loginManual;
-    if (w && !w.closed) w.location.href = r.url; else window.open(r.url, "_blank", "noopener");
+    if (!r.opened) window.open(r.url, "_blank", "noopener");
     loginMsg("ブラウザでログインしてね", { busy: true });
     clearInterval(loginTimer);
     loginTimer = setInterval(pollLogin, 1500);
   } catch (e) {
-    if (w) w.close();
     loginMsg(e.message, { err: true });
   }
 }
@@ -436,21 +468,43 @@ function kindTag(kind) {
   return k ? `<span class="kind-tag ${kind}" aria-label="${k[1]}">${k[0]}</span>` : "";
 }
 
-function itemHTML(it, extra = "", depth = 0, twist = "", n = 0, tkey = "", kidAsk = false) {
+function itemHTML(it, extra = "", depth = 0, twist = "", n = 0, tkey = "", kidAsk = false, kidDots = "", kidBusy = false) {
   // kidAsk: 畳んだ親の子（孫まで）が確認待ち。親の点も確認待ちの輪にして、畳んだままでも気づけるようにする
-  const working = WORKING.has(it.status) || kidAsk;
+  // kidBusy: 畳んだ親の子（サブエージェント含む）が作業中。親自身が止まっていても親の点をオレンジにする（右の子の点と合わせて「下で動いている」と分かる）
+  const selfWorking = WORKING.has(it.status);
+  const working = selfWorking || kidAsk || kidBusy;
   const unread = !working && isUnread(it.sid, it.updated);
   // 一覧は題名だけ（マウスを載せても説明は出さない）
   return `<button class="item ${it.sid === S.sel ? "active" : ""} ${unread ? "unread" : ""} ${twist ? "has-kids" : ""} ${extra}"${depthStyle(depth)} data-sid="${esc(it.sid)}">
-    ${twistHTML(tkey || it.sid, twist, n)}<span class="dot ${dotClass(working, unread, it.status === "waiting" || kidAsk)}"></span><span class="item-name">${esc(it.name)}</span>${depth ? kindTag((S.data?.forks || {})[it.sid] ? "fork" : "session") : ""}${actsHTML(it)}
+    ${twistHTML(tkey || it.sid, twist, n)}<span class="dot ${dotClass(working, unread, it.status === "waiting" || kidAsk)}"></span><span class="item-name">${esc(it.name)}</span>${kidDots}${depth ? kindTag((S.data?.forks || {})[it.sid] ? "fork" : "session") : ""}${actsHTML(it)}
   </button>`;
+}
+
+// 畳んだ親の行に出す、子の状態の点（子セッション・サブエージェントを1本1点。橙＝作業中、輪＝確認待ち、緑＝未読、灰＝止まっている）。
+// 多いときは点をやめて「動いている数/全部」にする。rows は { busy, ask, unread } の配列
+const KID_DOTS_MAX = 6;
+function kidDotsHTML(rows) {
+  if (!rows.length) return "";
+  const busy = rows.filter((r) => r.busy || r.ask).length, ask = rows.filter((r) => r.ask).length;
+  const label = `子 ${rows.length} 本${busy ? `（作業中 ${busy}${ask ? `、うち確認待ち ${ask}` : ""}）` : "（すべて止まっている）"}`;
+  if (rows.length > KID_DOTS_MAX) {
+    return `<span class="kid-dots many" role="img" aria-label="${label}"><span class="dot ${dotClass(busy > 0, false, busy > 0 && busy === ask)}"></span><span class="kid-n">${busy}/${rows.length}</span></span>`;
+  }
+  return `<span class="kid-dots" role="img" aria-label="${label}">${rows.map((r) => `<span class="dot ${dotClass(r.busy || r.ask, r.unread, r.ask)}"></span>`).join("")}</span>`;
 }
 
 // サブエージェントの行。押すと中身を読める（読むだけ）
 function subHTML(a, depth) {
   const tip = [a.type, a.model].filter(Boolean).join(" · ");
   return `<button class="item child sub ${a.sel === S.sel ? "active" : ""}"${depthStyle(depth)} data-sid="${esc(a.sel)}">
-    <span class="dot ${dotClass(a.running, !a.running && isUnread(a.sel, a.updated))}"></span><span class="item-name">${esc(a.desc)}</span>${kindTag("sub")}
+    <span class="dot ${dotClass(a.running, false)}"></span><span class="item-name">${esc(a.desc)}</span>${kindTag("sub")}
+  </button>`;
+}
+
+// 止まったサブエージェントを2本以上まとめた1行。文字は出さず下向きの矢印だけ（開くと上向き）。行のどこを押しても開閉（キーは "subs:親の会話ID"）
+function subPackHTML(n, key, open, depth) {
+  return `<button class="item child sub sub-pack ${open ? "open" : ""}"${depthStyle(depth)} data-twist="${esc(key)}" aria-expanded="${open}" aria-label="止まっているサブエージェント ${n} 本を${open ? "畳む" : "開く"}">
+    <svg class="pack-chev" viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
   </button>`;
 }
 
@@ -608,8 +662,9 @@ function section(key, title, count, body) {
 const PLUS_SVG = '<svg viewBox="0 0 20 20" width="13" height="13" aria-hidden="true"><path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
 // 一時フォルダ（/tmp など）。作業の途中で cd しただけの会話や、試験用の使い捨ての会話がここに入る
 const isTemp = (p) => /^\/(?:var\/)?tmp(?:\/|$)/.test(p || "");
-// 一覧のプロジェクトを決めるフォルダ。いまのフォルダが一時フォルダで、始まった場所が別にあるなら、始まった場所を使う
-const placeOf = (it) => (isTemp(it.cwd) && it.start_cwd && !isTemp(it.start_cwd) ? it.start_cwd : it.cwd);
+// 一覧のプロジェクトを決めるフォルダ。会話が始まった場所を使う（作業中に cd した先や、立ち上げ直したフォルダでは決めない）。
+// 始まった場所が一時フォルダか分からないときだけ、いまのフォルダを使う
+const placeOf = (it) => (it.start_cwd && !isTemp(it.start_cwd) ? it.start_cwd : it.cwd);
 
 // 会話のフォルダからプロジェクトを決める。~/project/<名前>/ の下は名前ごと（ワークツリーも同じ名前に入る）、
 // ほかのホーム下は一番上のフォルダ、ホームの外はそのフォルダ。フォルダが分からないものは「その他」
@@ -715,16 +770,16 @@ function renderList() {
   S.items = buildItems();
   // 初めて見るセッションは「今の時刻まで見た」ことにする（全部が未読にならないように）
   let seenChanged = false;
-  // 会話・ジョブ・サブエージェントは同じ S.seen で未読を数える（キーは会話 ID、サブエージェントは「親~a…」）
+  // 会話とジョブは同じ S.seen で未読を数える（キーは会話 ID）。サブエージェントは未読扱いしないので入れない
   const seenAll = new Map();
   for (const it of S.items.values()) seenAll.set(it.sid, it.updated || 0);
   for (const j of d.jobs || []) if (j.sessionId && !seenAll.has(j.sessionId)) seenAll.set(j.sessionId, j.updated || 0);
-  for (const list of Object.values(d.subagents || {})) for (const a of list) seenAll.set(a.sel, a.updated || 0);
   for (const [k, u] of seenAll) {
     if (!S.seen[k]) { S.seen[k] = u || 1; seenChanged = true; }
   }
   // 開いている会話は既読にする。値が進んだときだけ書く（前は一覧を描くたびに毎回 localStorage へ書いていた）
-  if (S.sel && seenAll.has(S.sel)) {
+  // 画面が隠れている（最小化など）間は既読にしない。そのあいだに終わった返答を、小窓（AdeOverlay.exe）で未読として出すため
+  if (S.sel && seenAll.has(S.sel) && !document.hidden) {
     const u = seenAll.get(S.sel) || 0;
     if (u > (S.seen[S.sel] || 0)) { S.seen[S.sel] = u; seenChanged = true; }
   }
@@ -778,6 +833,7 @@ function renderList() {
     jobs: (kidJobs.get(it.sid) || []).slice().sort((a, b) => (b.updated || 0) - (a.updated || 0)),
     subs: subsOf[it.sid] || [],
   });
+  S.kidsOf = kidsOf;   // 緑の吹き出し（donenote.js）が、子セッション・サブエージェントの進捗をまとめるのに使う
   const working = (it) => ["busy", "waiting", "run"].includes(it.status);
   // 子のどれかが動いているか（孫まで見る）
   const kidsBusy = (it, depth = 0) => {
@@ -844,7 +900,16 @@ function renderList() {
     order.push(it.sid);
     // 古い同名の束を持つ子は、自分の子が無ければその束の開閉を自分の印で出す
     const tw = n ? (open ? "open" : "shut") : extra ? extra.twist : "";
-    let h = itemHTML(it, depth ? "child" : "", depth, tw, n || (extra ? extra.n : 0), n ? it.sid : extra ? extra.key : "", n > 0 && !open && kidsAsk(it));
+    // 畳んだ親には、子ごとの状態の点を出す（開いているときは子の行がそのまま見えるので出さない）
+    const kidRows = n > 0 && !open ? [
+      ...groups.map((g) => g.kind === "item"
+        ? { busy: working(g.obj) || kidsBusy(g.obj), ask: g.obj.status === "waiting" || kidsAsk(g.obj), unread: !working(g.obj) && isUnread(g.obj.sid, g.obj.updated) }
+        : { busy: JOB_ACTIVE.has(g.obj.state), ask: g.obj.state === "blocked", unread: false }),
+      // サブエージェントは未読扱いしない。止まったものは2本以上なら1点にまとめる（開いたときの「止まっているサブエージェント N 本」と同じ）
+      ...subs.filter((a) => a.running).map(() => ({ busy: true, ask: false, unread: false })),
+      ...(subs.filter((a) => !a.running).length ? [{ busy: false, ask: false, unread: false }] : []),
+    ] : [];
+    let h = itemHTML(it, depth ? "child" : "", depth, tw, n || (extra ? extra.n : 0), n ? it.sid : extra ? extra.key : "", n > 0 && !open && kidsAsk(it), kidDotsHTML(kidRows), n > 0 && !open && kidsBusy(it));
     if (depth > 3) return h;
     if (open) {
       for (const g of groups) {
@@ -857,7 +922,15 @@ function renderList() {
         h += kidRow(g, depth + 1, g.older.length ? (gopen ? "open" : "shut") : "", g.older.length);
         if (gopen) for (const r of g.older) h += kidRow(r, depth + 2);
       }
-      for (const a of subs) { order.push(a.sel); h += subHTML(a, depth + 1); }
+      // サブエージェント: 動いているものは1本ずつ。止まったもの（終了・10分書き込みなし）は2本以上なら1行にまとめて、押すと開く
+      const idleSubs = subs.filter((a) => !a.running);
+      const packed = idleSubs.length >= 2;
+      for (const a of packed ? subs.filter((a) => a.running) : subs) { order.push(a.sel); h += subHTML(a, depth + 1); }
+      if (packed) {
+        const pkey = "subs:" + it.sid, popen = S.treeOpen.has(pkey) || (!S.treeShut.has(pkey) && idleSubs.some((a) => a.sel === S.sel));   // 開いているサブエージェントが束の中なら、束も開いておく
+        h += subPackHTML(idleSubs.length, pkey, popen, depth + 1);
+        if (popen) for (const a of idleSubs) { order.push(a.sel); h += subHTML(a, depth + 2); }
+      }
     }
     return h;
   };
@@ -920,12 +993,78 @@ function renderList() {
   renderHidden();
   renderInbox();
   applyPeek();
+  if (typeof doneNoteCheck === "function") doneNoteCheck(S.items);   // 緑になった会話の吹き出し（donenote.js）
+
+  // 返答が終わった会話があれば、使用量をすぐ取り直す
+  const busyNow = new Set(d.live.filter((s) => s.status === "busy").map((s) => s.sessionId));
+  // claude の返答から使用量が入ったときも取り直す（API は呼ばず、サーバーが持っている値を読むだけ）
+  const usageSeq = d.usage_seq || 0;
+  if ((S.busySids && [...S.busySids].some((sid) => !busyNow.has(sid))) || (S.usageSeq !== undefined && usageSeq !== S.usageSeq)) loadUsage();
+  S.busySids = busyNow;
+  S.usageSeq = usageSeq;
 
   // タブの題名と空の画面の数
   const busy = d.live.filter((s) => s.status === "busy").length;
   const waiting = d.live.filter((s) => s.status === "waiting").length + d.jobs.filter((j) => j.state === "blocked").length;
   document.title = waiting ? `(${waiting}) Claude ADE` : "Claude ADE";
   $("#empty-stats").textContent = `実行中のセッション ${d.live.length}・作業中 ${busy}・確認待ち ${waiting}`;
+  if (typeof paneMarks === "function") paneMarks();   // 2枠目以降で開いている会話の行に印（panes.js）
+  overlaySync(false);
+}
+
+// ---------------------------------------------------------------- 最小化したときの小窓（Windows の AdeOverlay.exe）へ送るもの
+
+// 確認待ち（ask）＞作業中（work）＞未読（fresh）。点の色は一覧と同じ。親の会話だけを出し、子セッション（claude --bg・親の下に出るもの）と
+// サブエージェントは出さない（本人指定）。いま開いている会話も入れる（隠れている間は既読にしないので、最小化中に終わった返答が未読になる）
+const OVERLAY_RANK = { ask: 0, work: 1, fresh: 2 };
+const OVERLAY = { sig: "", at: 0 };
+function overlayItems() {
+  const d = S.data;
+  if (!d || !S.items) return [];
+  const m = new Map();
+  const unread = (sid, updated) => !!S.seen[sid] && (updated || 0) > S.seen[sid] + 1;
+  const put = (sid, name, state, cwd) => {
+    if (!sid || !state) return;
+    const o = m.get(sid);
+    if (o && OVERLAY_RANK[o.state] <= OVERLAY_RANK[state]) return;
+    m.set(sid, { sid, name: name || sid.slice(0, 8), state, project: projectOf(cwd).name });
+  };
+  const jobSids = new Set((d.jobs || []).map((j) => j.sessionId).filter(Boolean));
+  for (const it of S.items.values()) {
+    if (it.hidden || it.nested || it.bg || jobSids.has(it.sid)) continue;
+    const st = it.status === "waiting" ? "ask" : WORKING.has(it.status) ? "work" : unread(it.sid, it.updated) ? "fresh" : "";
+    put(it.sid, it.name, st, placeOf(it));
+  }
+  return [...m.values()].sort((a, b) => OVERLAY_RANK[a.state] - OVERLAY_RANK[b.state]);
+}
+// 中身が変わったときと、60秒ごと（サーバーは150秒送られてこないと画面が止まったとみなす）に送る。分割の2枠目以降は送らない
+function overlaySync(force) {
+  if (EMBED || parent !== window || !S.data) return;
+  const items = overlayItems();
+  const sig = JSON.stringify(items);
+  const now = Date.now();
+  if (!force && sig === OVERLAY.sig && now - OVERLAY.at < 60000) return;
+  OVERLAY.sig = sig;
+  OVERLAY.at = now;
+  api("/api/overlay-state", { items }).catch(() => { OVERLAY.sig = ""; });
+}
+if (!EMBED) {
+  setInterval(() => overlaySync(false), 30000);
+  // 戻ってきたら、開いている会話を既読にして送り直す
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && S.data) renderList(); });
+}
+// 小窓で押された会話を開く。サーバーが sessions に載せる focus の番号が進んだときだけ。
+// 最初に受け取った番号は済んだものとして扱う。ただし15秒以内のものは、ADE の窓が無くて小窓が開き直させた直後なので開く
+function overlayFocus(f) {
+  if (EMBED || !f) return;
+  if (S.focusSeq === undefined) {
+    S.focusSeq = f.seq;
+    if (f.sid && f.sid !== S.sel && Date.now() / 1000 - (f.at || 0) < 15) select(f.sid);
+    return;
+  }
+  if (f.seq === S.focusSeq) return;
+  S.focusSeq = f.seq;
+  if (f.sid && f.sid !== S.sel) select(f.sid);
 }
 
 // ---------------------------------------------------------------- 待っているセッションの玉（入力欄の上）
@@ -1037,6 +1176,7 @@ function jobOf(sid) {
 }
 
 function renderHead() {
+  renderCtx();
   if (!S.sel) return;
   const it = current();
   const job = jobOf(S.sel);
@@ -1049,6 +1189,24 @@ function renderHead() {
   if (sub) { working = sub.running; asking = false; }
   if (!$("#h-title-edit").hidden) { /* 名前を変えている最中は書き換えない */ } else $("#h-title").textContent = name;
   $("#h-dot").className = `dot ${dotClass(working, false, asking)}`;
+}
+
+// ヘッダー右上のコンテキストの使用量。数字は server.py の parse_obj が meta.ctx（最新の返答の量）と meta.ctx_max（上限）に入れる
+function fmtTok(n) {
+  if (n >= 1_000_000) return `${+(n / 1_000_000).toFixed(n % 1_000_000 ? 1 : 0)}M`;
+  if (n >= 1000) return `${Math.round(n / 1000)}k`;
+  return String(n);
+}
+function renderCtx() {
+  const box = $("#ctx");
+  const used = S.meta.ctx, max = S.meta.ctx_max || 0;
+  if (!S.sel || used === undefined) { box.hidden = true; return; }
+  box.hidden = false;
+  const pct = max && used ? Math.min(100, (used / max) * 100) : 0;
+  box.querySelector(".ctx-bar").hidden = !max;
+  box.querySelector(".ctx-fill").style.width = `${pct}%`;
+  box.querySelector(".ctx-num").textContent = (used ? fmtTok(used) : "—") + (max ? ` / ${fmtTok(max)}` : "");
+  box.classList.toggle("high", pct >= 80);
 }
 
 // ---------------------------------------------------------------- 会話
@@ -1077,20 +1235,37 @@ function displayOf(agent) {
   return job ? job.name : agent;
 }
 
-function stepTool(e, r, live) {
+// ツールを使った返答は、その文の左の点をスパナのマーク（TOOL_SVG）にし、押すと使ったツールが文字で開く（stepSay の tools・.attached）。
+// 文より前に使ったツール（ターンの頭）は次の文のスパナにまとめ、文の上に開く。後に使ったツールは文の下に開く。
+// 後ろに文がまだ無いツールだけ、文字なしのマークの札（TOOL_IC）を置く。失敗があるときだけ赤くする
+const TOOL_SVG = '<svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path d="M10.2 2.3a3.3 3.3 0 0 0-3.9 4.3L2.6 10.3a1.3 1.3 0 0 0 1.9 1.9l3.7-3.7a3.3 3.3 0 0 0 4.3-3.9l-1.9 1.9-1.6-.3-.3-1.6z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
+const TOOL_IC = `<span class="tool-ic" aria-hidden="true">${TOOL_SVG}</span>`;
+// ツールが返した画像（スクリーンショット・Read で開いた画像）は、ツールを畳んだままでも見えるように行の下に並べる。押すと拡大
+const hasShots = (rs) => rs.some((r) => r && r.shots && r.rid);
+function shotsHTML(rs) {
+  const sid = encodeURIComponent(S.sel);
+  let h = "";
+  for (const r of rs) {
+    if (!r || !r.shots || !r.rid) continue;
+    for (let i = 0; i < r.shots; i++) h += `<img class="uimg shot" loading="lazy" alt="ツールの画像 ${i + 1}" src="/api/image?sid=${sid}&id=${encodeURIComponent(r.rid)}&n=${i}&r=1">`;
+  }
+  return h ? `<div class="uimgs shots">${h}</div>` : "";
+}
+function stepTool(e, r, live, inner = false, attached = false) {
   const st = r ? (r.err ? "err" : "ok") : live ? "run" : "wait";
   const peek = r ? peekOf(e, r) : "";
   // 開閉（S.open）は HTML に入れず、描いたあとに applyOpen で付ける（開閉しただけでかたまりが作り直されないように）
-  return `<div class="step tool" data-id="${esc(e.id)}">
+  return `<div class="step tool${r && r.err ? " err" : ""}${attached ? " attached" : ""}${!inner && hasShots([r]) ? " has-shots" : ""}" data-id="${esc(e.id)}">
     <span class="tl ${st}"></span>
-    <button class="tool-row" type="button" data-tool="${esc(e.id)}"><span class="tool-name">${esc(e.name)}</span>${e.to ? `<span class="tool-to">→ ${esc(displayOf(e.to))}</span>` : ""}<span class="tool-sum">${esc(e.sum)}</span>${r && r.err ? `<span class="tool-err">失敗</span>` : ""}<span class="chev">▶</span></button>
+    <button class="tool-row${inner ? "" : " compact"}" type="button" data-tool="${esc(e.id)}" aria-label="${esc(e.name)}${r && r.err ? "（失敗）" : ""}">${inner ? "" : TOOL_IC}<span class="tool-name">${esc(e.name)}</span>${e.to ? `<span class="tool-to">→ ${esc(displayOf(e.to))}</span>` : ""}<span class="tool-sum">${esc(e.sum)}</span>${r && r.err ? `<span class="tool-err">失敗</span>` : ""}<span class="chev">▶</span></button>
     <div class="tool-detail"><div class="io"><span class="io-l">IN</span><pre>${esc(e.detail || e.sum)}</pre>${r ? `<span class="io-l">OUT</span><pre class="${r.err ? "err" : ""}">${esc(r.text || "（出力なし）")}${r.more ? "\n…" : ""}</pre>` : ""}</div></div>
+    ${inner ? "" : shotsHTML([r])}
   </div>`;
 }
 
 // 続けて使ったツールは1行にまとめて畳んでおく（押すと中身が出る）
-function stepTools(list, results, lastTool, running) {
-  if (list.length === 1) return stepTool(list[0], results.get(list[0].tool), running && list[0] === lastTool);
+function stepTools(list, results, lastTool, running, attached = false) {
+  if (list.length === 1) return stepTool(list[0], results.get(list[0].tool), running && list[0] === lastTool, false, attached);
   const gid = "g:" + list[0].id;
   const rs = list.map((e) => results.get(e.tool));
   const live = running && list.includes(lastTool);
@@ -1099,20 +1274,28 @@ function stepTools(list, results, lastTool, running) {
   for (const e of list) { const n = String(e.name).split(" · ")[0]; count.set(n, (count.get(n) || 0) + 1); }
   const names = [...count].map(([n, c]) => (c > 1 ? `${n} ×${c}` : n)).join(" · ");
   const errs = rs.filter((r) => r && r.err).length;
-  return `<div class="step tools">
+  // 札はマークだけ（名前と回数は読み上げ用の aria-label）。失敗があるときだけ札ごと赤くする（.err）
+  return `<div class="step tools${errs ? " err" : ""}${attached ? " attached" : ""}${hasShots(rs) ? " has-shots" : ""}">
     <span class="tl ${st}"></span>
-    <button class="tool-row" type="button" data-tool="${esc(gid)}"><span class="tool-name">ツール ${list.length} 回</span><span class="tool-sum">${esc(names)}</span>${errs ? `<span class="tool-err">失敗 ${errs}</span>` : ""}<span class="chev">▶</span></button>
-    <div class="tools-body">${list.map((e) => stepTool(e, results.get(e.tool), running && e === lastTool)).join("")}</div>
+    <button class="tool-row compact" type="button" data-tool="${esc(gid)}" aria-label="${esc(names)}${errs ? `（失敗 ${errs}）` : ""}">${TOOL_IC}<span class="tool-name tool-names">${esc(names)}</span>${errs ? `<span class="tool-err">失敗 ${errs}</span>` : ""}<span class="chev">▶</span></button>
+    <div class="tools-body">${list.map((e) => stepTool(e, results.get(e.tool), running && e === lastTool, true)).join("")}</div>
+    ${shotsHTML(rs)}
   </div>`;
 }
 // 開いているツール（S.open）に open を付ける。描き直したかたまりだけに使う
 function applyOpen(root) {
   if (!S.open.size) return;
   for (const row of root.querySelectorAll("[data-tool]")) if (S.open.has(row.dataset.tool)) row.parentElement.classList.add("open");
+  for (const b of root.querySelectorAll("[data-tool-for]")) if (S.open.has(b.dataset.toolFor.split(" ")[0])) b.parentElement.classList.add("tools-open");
 }
 
-function stepSay(e) {
-  return `<div class="step say ${e.synthetic ? "synthetic" : ""}"><span class="tl"></span><div class="md">${mdc(e.id, e.text)}</div></div>`;
+// tools（[{ gid, err, live }]。文の前と後のかたまり）があれば、左の点をスパナのボタンにする。押すと前後のかたまりをまとめて開閉する
+function stepSay(e, tools = []) {
+  const err = tools.some((t) => t.err), live = tools.some((t) => t.live);
+  const tl = tools.length
+    ? `<button type="button" class="tl tl-tool${err ? " err" : live ? " run" : ""}" data-tool-for="${esc(tools.map((t) => t.gid).join(" "))}" aria-label="使ったツール${err ? "（失敗あり）" : ""}">${TOOL_SVG}</button>`
+    : `<span class="tl"></span>`;
+  return `<div class="step say ${e.synthetic ? "synthetic" : ""}${tools.length ? " has-tools" : ""}">${tl}<div class="md">${mdc(e.id, e.text)}</div></div>`;
 }
 
 function nearBottom() {
@@ -1123,6 +1306,50 @@ function toBottom() {
   const sc = $("#scroller");
   sc.scrollTop = sc.scrollHeight;
   $("#to-bottom").hidden = true;
+}
+
+// ---------------------------------------------------------------- 会話の巻き戻し（Claude Code の Esc 2回と同じ）
+
+const REWIND_SVG = '<svg viewBox="0 0 20 20" width="12" height="12" aria-hidden="true"><path d="M7.5 5 4 8.5 7.5 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 8.5h7a4 4 0 0 1 0 8H9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
+
+// 巻き戻せる会話か。サブエージェント・止まった子セッション（ジョブ）・動いている claude --bg の子は読むだけか別の送り方なので出さない
+function canRewind() {
+  if (!S.sel || S.sel.includes("~") || jobOf(S.sel)) return false;
+  const it = current();
+  return !(it && it.kind === "live" && it.bg && !it.own);
+}
+
+// 発言の「ここから戻す」。その発言とその後ろを会話から外し、発言の本文を入力欄に戻す。戻すのは会話だけでファイルは戻らない
+async function rewindTo(id) {
+  const sid = S.sel;
+  const e = S.entries.find((x) => x.k === "user" && x.id === id);
+  if (!sid || !e || S.rewinding) return;
+  const running = !!(S.run && S.run.state === "running");
+  const head = firstLine(e.text) || (e.images ? `画像 ${e.images} 枚` : "");
+  const ok = await confirmDialog("この発言の前まで戻す",
+    `「${head.length > 60 ? head.slice(0, 60) + "…" : head}」とその後ろのやりとりを会話から外す。発言の本文は入力欄に戻る。\n戻すのは会話だけで、書き換えたファイルは元に戻らない。${running ? "\n返答中なので、止めてから戻す。" : ""}`, "戻す");
+  if (!ok || S.sel !== sid) return;
+  S.rewinding = true;
+  try {
+    const r = await api("/api/rewind", { sid, id });
+    if (draftTimer) flushDraft();
+    const text = typeof r.text === "string" && r.text.trim() ? r.text : e.text;
+    const typed = S.sel === sid ? $("#input").value : (S.drafts[sid] || "");
+    // 打ちかけの文があれば消さずに後ろへ残す
+    const v = typed.trim() ? `${text}\n\n${typed}` : text;
+    if (v) S.drafts[sid] = v; else delete S.drafts[sid];
+    LS.set("drafts", S.drafts);
+    if (S.sel === sid) {
+      await select(sid, true);
+      const inp = $("#input");
+      if (!inp.disabled) { inp.focus(); inp.setSelectionRange(text.length, text.length); }
+    }
+    toast(e.images ? "戻した（画像は入力欄に戻していない）" : "戻した");
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    S.rewinding = false;
+  }
 }
 
 // 会話を「かたまり」（1ターンぶんの返答・1つの発言・区切り）の並びにする。key はかたまりの最初の項目の id。
@@ -1138,33 +1365,59 @@ function logBlocks() {
   const uniq = (key) => { const n = used.get(key) || 0; used.set(key, n + 1); return n ? `${key}#${n}` : key; };
   const push = (key, html, parts) => blocks.push({ key: uniq(key), html, parts });
   if (S.truncated) push("trunc", `<div class="trunc">これより前は省略している</div>`);
+  // 「ここから戻す」を出す発言: 人が送った発言（作業の途中で送ったもの・別セッションからの依頼は除く）のうち、
+  // 最後に会話を圧縮したより後のもの（圧縮より前へは claude が戻せない）。読むだけの会話には出さない
+  const rwOn = canRewind();
+  let rwFrom = 0;
+  if (rwOn) for (let i = S.entries.length - 1; i >= 0; i--) if (S.entries[i].k === "divider" && S.entries[i].text === "会話を圧縮した") { rwFrom = i + 1; break; }
   let parts = [], turnKey = "", tools = [];
-  const flush = () => { if (tools.length) { parts.push({ key: uniq("g:" + tools[0].id), html: stepTools(tools, results, lastTool, running) }); tools = []; } };
+  // 続けて使ったツールを 1 つのかたまりにする。直前が返答の文なら、その文の左の点をスパナにして、かたまりはそこから開く（after）。
+  // 直前に文が無い（ターンの頭の）かたまりは lead に取っておき、次の文が来たらその文のスパナにまとめる（before）
+  let lead = null;
+  const info = (list) => ({ gid: list.length === 1 ? list[0].id : "g:" + list[0].id, err: list.some((t) => results.get(t.tool)?.err), live: running && list.includes(lastTool) });
+  const sayHTML = (p) => stepSay(p.say, [p.before, p.after].filter(Boolean));
+  const flush = () => {
+    if (!tools.length) return;
+    const prev = parts[parts.length - 1];
+    const attach = !!prev?.say;
+    const part = { key: uniq("g:" + tools[0].id), html: stepTools(tools, results, lastTool, running, attach), tools };
+    if (attach) { prev.after = info(tools); prev.html = sayHTML(prev); } else lead = part;
+    parts.push(part);
+    tools = [];
+  };
   const close = () => {
     flush();
     if (turnKey) { push(turnKey, `<div class="turn">${parts.map((p) => p.html).join("")}</div>`, parts); parts = []; turnKey = ""; }
+    lead = null;
   };
-  for (const e of S.entries) {
-    if (e.k === "result") continue;
+  S.entries.forEach((e, idx) => {
+    if (e.k === "result") return;
     if (e.k === "say" || e.k === "tool") {
       if (!turnKey) turnKey = "t:" + e.id;
-      if (e.k === "tool") { tools.push(e); continue; }
+      if (e.k === "tool") { tools.push(e); return; }
       flush();
-      parts.push({ key: uniq("s:" + e.id), html: stepSay(e) });
-      continue;
+      const p = { key: uniq("s:" + e.id), say: e, before: null, after: null };
+      if (lead && parts[parts.length - 1] === lead) { lead.html = stepTools(lead.tools, results, lastTool, running, true); p.before = info(lead.tools); }
+      lead = null;
+      p.html = sayHTML(p);
+      parts.push(p);
+      return;
     }
     close();
     if (e.k === "user") {
       const from = e.from ? `<span class="from">${esc(displayOf(e.from))} から届いた依頼</span>` : "";
       const note = e.mid ? "作業の途中で送った · " : "";
       const pinText = (e.from ? `${displayOf(e.from)} から: ` : "") + (e.text || (e.images ? `画像 ${e.images} 枚` : ""));
-      push("u:" + e.id, `<div class="msg user ${e.from ? "xmsg" : ""}" data-pin="${esc(pinText.slice(0, 400))}"><div class="ubox">${from}${esc(e.text)}${e.images ? thumbs(e.id, e.images) : ""}</div><div class="when">${esc(note + hm(e.ts))}</div></div>`);
+      const rw = rwOn && idx >= rwFrom && !e.mid && !e.from && /^[0-9a-f-]{36}$/.test(e.id)
+        ? `<button class="u-rw" type="button" data-rw="${esc(e.id)}" aria-label="この発言の前まで会話を戻す">${REWIND_SVG}<span>ここから戻す</span></button>` : "";
+      const tags = (e.tags || []).length ? `<span class="utags">${e.tags.map((t) => `<span class="utag">${esc(t)}</span>`).join("")}</span>` : "";
+      push("u:" + e.id, `<div class="msg user ${e.from ? "xmsg" : ""}" data-pin="${esc(pinText.slice(0, 400))}"><div class="ubox">${from}${tags}${esc(e.text)}${e.images ? thumbs(e.id, e.images) : ""}</div><div class="when">${rw}${esc(note + hm(e.ts))}</div></div>`);
     } else if (e.k === "command") {
       push("c:" + e.id, `<div class="command"><span>${esc(e.text)}</span></div>`);
     } else if (e.k === "divider") {
       push("d:" + e.id, `<div class="divider">${esc(e.text)}</div>`);
     }
-  }
+  });
   close();
   if (!S.entries.length && !S.optimistic.length && !running) push("empty", `<div class="trunc">まだ会話がない</div>`);
   return blocks;
@@ -1265,7 +1518,8 @@ function renderLive() {
   for (const o of S.optimistic) {
     const k = `o:${o.at}`, n = keys.get(k) || 0;
     keys.set(k, n + 1);
-    blocks.push({ key: n ? `${k}#${n}` : k, html: `<div class="msg user"><div class="ubox">${esc(o.text)}${(o.images || []).length ? localThumbs(o.images) : ""}</div><div class="when">送信中</div></div>` });
+    const tags = (o.tags || []).length ? `<span class="utags">${o.tags.map((t) => `<span class="utag">${esc(t)}</span>`).join("")}</span>` : "";
+    blocks.push({ key: n ? `${k}#${n}` : k, html: `<div class="msg user"><div class="ubox">${tags}${esc(o.text)}${(o.images || []).length ? localThumbs(o.images) : ""}</div><div class="when">送信中</div></div>` });
   }
   let html = "";
   const r = S.run;
@@ -1278,7 +1532,15 @@ function renderLive() {
   }
   if (steps.length) blocks.push({ key: "turn", html: `<div class="turn">${steps.join("")}</div>` });
   if (r && !running && r.ended && Date.now() / 1000 - r.ended < 600) {
-    if (r.state === "error") html = `<div class="run-err">${esc(r.error || "失敗した")}</div>`;
+    if (r.state === "error") {
+      // 使用量の上限などは claude が会話に同じ文言の赤い発言（synthetic）を書き込むので、箱まで出すと二重になる
+      const norm = (s) => String(s || "").replace(/\s+/g, " ").trim();
+      const err = norm(r.error);
+      let last = null;
+      for (let i = S.entries.length - 1; i >= 0; i--) { if (S.entries[i].k === "say") { last = S.entries[i]; break; } }
+      const dup = !!(last && last.synthetic && err && (norm(last.text) === err || norm(last.text).includes(err) || err.includes(norm(last.text))));
+      if (!dup) html = `<div class="run-err">${esc(r.error || "失敗した")}</div>`;
+    }
     else if (r.state === "stopped") html = `<div class="run-end">止めた</div>`;
     else if (r.result) {
       html = `<div class="run-end">完了 · ${secs((r.result.ms || 0) / 1000)}</div>`;
@@ -1378,7 +1640,7 @@ function promptCard(r) {
     el.innerHTML = `<div class="pc-head">${esc(plan ? "この計画で進めていい？" : p.tool ? `${p.label} を使っていい？` : "子セッションが確認を待っている")}</div>
       ${p.title && !plan && p.title !== p.summary ? `<div class="pc-title">${esc(p.title)}</div>` : ""}${body}
       ${p.readonly ? `<div class="pc-note">この確認は、子の画面（ターミナルで claude attach ${esc(p.job)}）で答える</div>`
-        : `<div class="pc-acts">${p.child ? "" : `<input class="pc-why" type="text" placeholder="拒否する理由（書かなくてもよい）" autocomplete="off">`}
+        : `<div class="pc-acts">${p.child ? "" : `<input class="pc-why" type="text" placeholder="拒否する理由" autocomplete="off">`}
       <button type="button" class="ghost pc-no">拒否</button><button type="button" class="ghost pc-ok">許可</button></div>`}`;
     el.addEventListener("click", (ev) => {
       if (ev.target.closest(".pc-ok")) sendAnswer(r, p, true, null);
@@ -1432,7 +1694,7 @@ const IMG_OK = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const ATTACH_MAX = 5;
 const IMG_B64_MAX = 6_500_000;
 
-const draftKey = () => S.sel || (S.newChat ? "new" : "");   // 新しい会話（まだ sid が無い）の下書き・添付は "new" に置く
+const draftKey = () => S.sel || (S.newChat && !QMODE ? "new" : "");   // 新しい会話（まだ sid が無い）の下書き・添付は "new" に置く
 const attached = () => S.attachBy[draftKey()] || [];
 
 function thumbs(id, n) {
@@ -1576,7 +1838,7 @@ function renderQueue() {
   // 見出しは出さない。止まっているときだけ、理由と「続きを送る」を1行で出す（外すと復旧できなくなる）
   if (!running) h += `<div class="q-head">${note ? `<span class="q-note">${esc(note)}</span>` : `<span class="grow"></span>`}<button type="button" class="q-btn primary" data-q="resume">続きを送る</button></div>`;
   q.forEach((it, i) => {
-    const first = (it.text.split("\n").find((l) => l.trim()) || "").trim();
+    const first = (stripAdePrefix(it.text).split("\n").find((l) => l.trim()) || "").trim();
     const label = first || (it.images ? "（画像だけ）" : "");
     h += `<div class="q-item"><span class="q-n">${i + 1}</span><span class="q-t">${esc(label)}</span>`
       + (it.images ? queueImgsHTML(it) : "")
@@ -1614,18 +1876,18 @@ function composerState() {
   if (running) {
     // 直接渡せるのは、待ちが無く・止めている最中でなく・モデルと effort が今のままのとき。それ以外は終わってから順に送る
     const r = S.run;
-    const later = (r.queue || []).length || r.stopping || ($("#model").value || "") !== (r.want_model || "") || ($("#effort").value || "") !== (r.want_effort || "");
-    return { off: false, hint: later ? "追加の指示（Enter で送信・今の返答が終わってから送る）" : "追加の指示（Enter で送信・作業の合間に読み込まれる）", running, later };
+    const later = (r.queue || []).length || r.stopping || (sendModel() && sendModel() !== (r.want_model || "")) || ($("#effort").value || "") !== (r.want_effort || "");
+    return { off: false, hint: "追加の指示", running, later };
   }
   if (it && it.kind === "live" && it.status === "busy") return { off: true, hint: "作業中", running };
   return { off: false, hint: "", running };
 }
 
-const INPUT_HINT = "指示を入力（Enter で送信・Shift+Enter で改行）";
+const INPUT_HINT = "指示を入力";
 function updateComposer() {
   if (!S.sel && !S.newChat) return;
   const c = composerState();
-  $("#input").placeholder = S.newChat ? "最初の指示を入力（Enter で新しい会話を作る）" : c.hint || INPUT_HINT;
+  $("#input").placeholder = S.newChat ? (QMODE ? "質問を入力" : "最初の指示を入力") : c.hint || INPUT_HINT;
   $(".box").classList.toggle("disabled", c.off);
   $("#input").disabled = c.off;
   $("#btn-send").hidden = false;
@@ -1669,6 +1931,16 @@ function splitPrefix(kind) {
   const want = [o.model && `モデルは ${o.model}`, o.effort && `effort は ${o.effort}`].filter(Boolean).join("、");
   return `[分担: ${SPLIT_LABEL[kind]}] ade-split スキルを使い、次の依頼を${SPLIT_LABEL[kind]}で分担して進めて。${want ? `分担先の${want} にして。` : ""}\n\n`;
 }
+// 送った直後の仮の吹き出し。ADE が付けた前置き（分担・図解・進捗）は外してタグにする。
+// 会話ファイルに載った発言はサーバーが同じように前置きを外して返すので（server.py の strip_ade_prefix）、外した文どうしで照合できる。
+// 前置きの形は下の ADE_PREFIX_RE（stripAdePrefix と共用）
+const ADE_TAG = { "分担: サブエージェント": "サブ", "分担: セッション分割": "分割", "図解": "図解", "進捗": "進捗" };
+function optimisticOf(body, images, extra) {
+  const tags = [];
+  let text = body, m;
+  while ((m = ADE_PREFIX_RE.exec(text))) { tags.push(ADE_TAG[m[1]]); text = text.slice(m[0].length); }
+  return { text, tags, images, at: Date.now(), ...(extra || {}) };
+}
 // 「サブ」「分割」ボタンの表示（モデル・effort を指定してあれば小さな点）
 function renderSplitBtns() {
   document.querySelectorAll(".tg[data-split]").forEach((b) => {
@@ -1688,7 +1960,9 @@ function renderSplitMenu() {
   const col = (title, key, list) => `<div class="sm-col"><div class="menu-head">${title}</div>${list.map(([v, l]) =>
     `<button type="button" data-k="${key}" data-v="${v}"${o[key] === v ? " data-check" : ""}><span>${esc(v ? l : blank)}</span>${o[key] === v ? CHECK : ""}</button>`).join("")}</div>`;
   const title = kind === "main" ? "モデルと effort" : `${SPLIT_LABEL[kind]}の分担先`;
-  $("#split-menu").innerHTML = `<div class="sm-title">${esc(title)}</div>${col("モデル", "model", SPLIT_MODELS)}${col("effort", "effort", SPLIT_EFFORTS)}`;
+  // ローカルモデルはこの画面の送信にだけ使える（分担先の子セッションには環境変数を渡せない）ので、main のときだけ足す
+  const models = kind === "main" && S.localModel ? [...SPLIT_MODELS, ["local", S.localModel.label]] : SPLIT_MODELS;
+  $("#split-menu").innerHTML = `<div class="sm-title">${esc(title)}</div>${col("モデル", "model", models)}${col("effort", "effort", SPLIT_EFFORTS)}`;
 }
 function closeSplitMenu() {
   const m = $("#split-menu");
@@ -1718,14 +1992,42 @@ function openSplitMenu(kind) {
   m.style.left = Math.max(8, Math.min(r.left - 8, innerWidth - mr.width - 8)) + "px";
   m.style.top = Math.max(8, r.top - 6 - mr.height) + "px";
 }
+// 分担・図解・進捗のボタンが付けた前置きを外す（会話の吹き出しでは server.py の strip_ade_prefix が外して印にする）
+const ADE_PREFIX_RE = /^\[(分担: サブエージェント|分担: セッション分割|図解|進捗)\][^\n]*\n\n/;   // 1つ目の括弧は ADE_TAG の引き当てに使う
+function stripAdePrefix(s) {
+  let t = s || "", m;
+  while ((m = ADE_PREFIX_RE.exec(t))) t = t.slice(m[0].length);
+  return t;
+}
 // 図解の指定（入力欄の「図解」ボタン）。送る文の先頭に付けると、受けた claude が zukai スキルで図にする。
-// ブラウザは勝手に開かせず（--no-open）、ヘッダー右上の図解の一覧から開く
-const ZUKAI_PREFIX = "[図解] zukai スキルを使い、次の質問を動く図にして解説して。zukai.py には --no-open を付けて作る（図は claude-ade の右上の「図解」の一覧から開く）。\n\n";
+// ブラウザは勝手に開かせず（--no-open）、できた図は図解の枠（panes.js）に出す。ヘッダー右上の図解の一覧からも開ける
+const ZUKAI_PREFIX = "[図解] zukai スキルを使い、次の質問を動く図にして解説して。zukai.py には --no-open を付けて作る（図はできしだい claude-ade の図解の枠に出る）。\n\n";
+function zukaiStarted() {
+  if (EMBED) toParent({ t: "zukai" });   // 枠を並べているのは親の画面
+  else if (typeof zpWait === "function") zpWait();
+}
 function setZukai(on) {
   S.zukai = !!on;
   $("#btn-zukai")?.setAttribute("aria-pressed", String(S.zukai));
 }
-// 図解の一覧（ヘッダー右上）。15秒ごとに取り直し、前に一覧を開いたあとに増えた図に印を付ける
+// 進捗管理（入力欄の「進捗」ボタン）。分担・図解と違って1回では解除されず、会話ごとにオン・オフを覚える。
+// オンの会話では、送る文の先頭に指示を付ける。受けた claude が task-intake の進め方で進捗管理表を作り、更新しながら進める。
+// 表ができると、緑の吹き出し（donenote.js）とホバーのポップアップに進捗が出る。新しい会話の画面でのオンは、最初の送信でその会話に移る
+function progressMap() { return (S.progressBy ||= LS.get("progress", {})); }
+function progressOn(sid) { return !!progressMap()[sid || "new"]; }
+function renderProgressBtn() { $("#btn-progress")?.setAttribute("aria-pressed", String(progressOn(S.newChat ? "" : S.sel))); }
+function setProgress(on) {
+  const k = S.newChat ? "new" : S.sel;
+  if (!k) return;
+  if (on) progressMap()[k] = 1; else delete progressMap()[k];
+  LS.set("progress", progressMap());
+  renderProgressBtn();
+}
+function progressPrefix(sid) {
+  const idLine = sid ? `進捗管理表の「セッション: ${sid}」の行も書く。` : "";
+  return `[進捗] この会話は進捗管理する。task-intake の進め方で進捗管理表を、無ければ作り、あれば開いて、今回の依頼をタスクの行に分けて、終わった行から状態を更新しながら進めて。子セッションやサブエージェントに任せた作業も、表の行に入れて、終わったら更新して。${idLine}\n\n`;
+}
+// 図解の一覧（サイドバー最上段のマーク）。5秒ごとに取り直し、前に一覧を開いたあとに増えた図に印を付ける
 const ZK = { items: [], seen: LS.get("zukaiSeen", 0), shown: 0 };
 const zkNew = (it) => it.mtime > ZK.seen;
 async function loadZukai() {
@@ -1739,6 +2041,7 @@ async function loadZukai() {
   const badge = $("#zk-btn .zk-badge");
   if (badge) { badge.hidden = !n; badge.textContent = n > 9 ? "9+" : String(n); }
   if (!$("#zk-menu").hidden) renderZukaiMenu();
+  if (typeof zpFollow === "function") zpFollow();
 }
 function zkWhen(ms) {
   const d = new Date(ms);
@@ -1769,7 +2072,7 @@ function openZukaiMenu() {
   btn.setAttribute("aria-expanded", "true");
   const r = btn.getBoundingClientRect();
   const mr = m.getBoundingClientRect();
-  m.style.left = Math.max(8, Math.min(r.right - mr.width, innerWidth - mr.width - 8)) + "px";
+  m.style.left = Math.max(8, Math.min(r.left, innerWidth - mr.width - 8)) + "px";
   m.style.top = (r.bottom + 6) + "px";
   const top = ZK.items[0]?.mtime || 0;   // 一覧を開いたら見たことにする
   if (top > ZK.seen) { ZK.seen = top; LS.set("zukaiSeen", top); }
@@ -1807,9 +2110,9 @@ async function send() {
   updateComposer();
   const split = text ? S.split : "";
   const zukai = !!(text && S.zukai);
-  const body = (zukai ? ZUKAI_PREFIX : "") + (split ? splitPrefix(split) : "") + text;
+  const body = (text && progressOn(sid) ? progressPrefix(sid) : "") + (zukai ? ZUKAI_PREFIX : "") + (split ? splitPrefix(split) : "") + text;
   try {
-    const r = await api("/api/send", { sid, text: body, model: $("#model").value, effort: $("#effort").value,
+    const r = await api("/api/send", { sid, text: body, model: sendModel(), effort: $("#effort").value,
                                        images: imgs.map(({ media_type, data }) => ({ media_type, data })) });
     // 送った分だけを入力欄・下書き・画像から外す。返事を待つあいだに続けて打った文や貼った画像、
     // 別の会話へ移っていたらその会話の入力欄には触らない（子セッションへの送信などは数秒かかる）
@@ -1822,11 +2125,11 @@ async function send() {
     if (d) S.drafts[sid] = d; else delete S.drafts[sid];
     LS.set("drafts", S.drafts);
     if (split && S.split === split) setSplit("");   // 分担の指定はその1回だけ
-    if (zukai) setZukai(false);   // 図解の指定もその1回だけ
+    if (zukai) { setZukai(false); zukaiStarted(); }   // 図解の指定もその1回だけ。図解の枠を開いて図ができるのを待つ
     if (r.queued) { if (here && S.run) S.run.queue = r.queue; if (here) renderQueue(); }
     else if (r.mode === "fork") toast("分岐した新しい会話として送った");
     else if (r.mode === "attach") toast("子セッションに直接送った");
-    else if (here) { S.optimistic.push({ text: body, images: imgs.map((i) => i.url), at: Date.now(), inject: r.mode === "inject" }); renderLive(); toBottom(); }
+    else if (here) { S.optimistic.push(optimisticOf(body, imgs.map((i) => i.url), { inject: r.mode === "inject" })); renderLive(); toBottom(); }
   } catch (e) {
     toast(e.message);
   } finally {
@@ -1875,7 +2178,6 @@ function btwReset(sid) {
   BTW.pending = null;
   BTW.sid = sid;
   BTW.name = $("#h-title").textContent || "この会話";
-  $("#btw-note").textContent = `「${BTW.name}」の会話の中身だけで答える（聞くたびに新しい発言も渡す）。会話には残らず、閉じると終わる`;
   $("#btw-thread").innerHTML = '<div id="btw-live" class="btw-live" hidden></div>';
   $("#btw-input").value = "";
 }
@@ -2139,14 +2441,37 @@ async function escStop() {
 
 // ---------------------------------------------------------------- 選ぶ・つなぐ
 
+// 1会話モードでは自分で SSE を張らず、親の画面（panes.js）にまとめて受けてもらう。
+// Chrome は同じホストへの同時接続が 6 本までで、枠ごとに張ると枠が増えたときに API の要求が詰まるため。
+// EventSource と同じ形（addEventListener・onerror・close）で、親から届いたイベントを流す
+function parentStream(sid, offset) {
+  const key = Math.random().toString(36).slice(2, 12);
+  const fns = {};
+  const es = {
+    onerror: null,
+    addEventListener(t, fn) { (fns[t] ||= []).push(fn); },
+    close() { window.removeEventListener("message", onMsg); toParent({ t: "unsub", key }); },
+  };
+  function onMsg(e) {
+    if (e.origin !== location.origin || e.source !== parent || !e.data || e.data.t !== "ev" || e.data.key !== key) return;
+    if (e.data.event === "error") { es.onerror?.(); return; }
+    for (const fn of fns[e.data.event] || []) fn({ data: e.data.data });
+  }
+  window.addEventListener("message", onMsg);
+  toParent({ t: "sub", key, sid, offset });
+  setTimeout(() => { for (const fn of fns.open || []) fn({}); }, 0);
+  return es;
+}
+
 function connect() {
   if (S.es) S.es.close();
   const url = S.sel ? `/api/stream?sid=${encodeURIComponent(S.sel)}&offset=${S.offset}` : "/api/stream";
-  const es = new EventSource(url);
+  const es = EMBED && !QMODE && S.sel && parent !== window ? parentStream(S.sel, S.offset) : new EventSource(url);
   S.es = es;
   es.addEventListener("open", () => { S.esFails = 0; });
   es.addEventListener("sessions", (ev) => {
     S.data = JSON.parse(ev.data);
+    overlayFocus(S.data.focus);
     // サーバーが落ちて立ち上げ直したなどで、返答中のはずの返答がサーバーに無い。返答中の表示（経過の秒数・止めるボタン）を消す。
     // 本当に返答中なら同じ流れの直後に run が届いて戻る（runs は毎回その時点の状態で作られる）
     const r = S.run;
@@ -2163,6 +2488,7 @@ function connect() {
     const d = JSON.parse(ev.data);
     S.offset = d.offset;
     Object.assign(S.meta, d.meta || {});
+    renderCtx();
     if (!d.entries.length) return;
     S.entries.push(...d.entries);
     if (S.entries.length > 1200) {
@@ -2231,8 +2557,49 @@ function onRun(r) {
   if (!S.liveRaf) S.liveRaf = requestAnimationFrame(() => { S.liveRaf = 0; renderQueue(); renderLive(); updateComposer(); });
 }
 
+// 入力欄のモデル・effort は、会話ごとに持つ。入力欄の選択は1つしかないので、そのままだと
+// ある会話で選んだモデルが、別の会話へ移ったあとの送信に付いて行き、その会話のモデルを変えてしまう。
+// 選んだ会話にだけ覚えさせる。選んでいない会話は、その会話でいま使っているモデルを出し、送るときはモデルを付けない
+// （既定のモデルを付けて送ると、サーバーが set_model でその会話のモデルを既定に変えてしまう）
+const modelAlias = (id) => (S.localModel && id === S.localModel.model ? "local" : /opus/i.test(id || "") ? "opus" : /sonnet/i.test(id || "") ? "sonnet" : /haiku/i.test(id || "") ? "haiku" : "");
+// ローカルモデル（社内サーバー）の設定ファイルがあるときだけ、モデルの選択肢に足す
+function syncLocalOption() {
+  const sel = $("#model");
+  if (!sel) return;
+  const cur = [...sel.options].find((o) => o.value === "local");
+  if (!S.localModel) { if (cur) cur.remove(); return; }
+  if (cur) { cur.textContent = S.localModel.label; return; }
+  const o = document.createElement("option");
+  o.value = "local";
+  o.textContent = S.localModel.label;
+  sel.append(o);
+}
+// 送信に付けるモデル。この会話で利用者が選んだときだけ付け、それ以外は空（その会話のモデルのまま）
+// 返答中に、動いているのと同じモデルを選んだだけなら付けない（付けると「変えた」扱いで待ちに回る）
+const sendModel = () => {
+  const m = ((S.optBy || {})[S.sel] || {}).model ?? "";
+  const r = S.run;
+  return m && m !== "local" && r && r.state === "running" && !r.want_model && modelAlias(r.model) === m ? "" : m;
+};
+function applyOpts(sid, curModel = "", run = null) {
+  const o = (S.optBy || {})[sid] || {};
+  // この画面で選んでいない会話の返答中は、動いている effort のままにする（読み込み直しで既定に戻ると、送った指示が待ちに回る）
+  // run は読み込んだ会話のもの。まだ返答が無いうちは、そのプロセスのモデルを出す
+  const running = run && run.state === "running";
+  const cur = curModel || (run && (run.model || run.want_model)) || "";
+  S.applyingOpts = true;
+  try {
+    for (const [id, v] of [["#model", o.model ?? modelAlias(cur)], ["#effort", o.effort ?? (running ? run.want_effort : S.defEffort) ?? ""]]) {
+      const el = $(id);
+      el.value = v || "";
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+  } finally { S.applyingOpts = false; }
+}
+
 async function select(sid, keepState) {
   if (!sid) return;
+  if (typeof paneTake === "function" && paneTake(sid)) return;   // 1枠目を閉じているときは、ほかの枠に入れる（panes.js）
   if (draftTimer) flushDraft();       // 打ちかけの下書きを、移る前の会話に残す
   askHide();
   endNewChat();
@@ -2244,6 +2611,9 @@ async function select(sid, keepState) {
   }
   S.sel = sid;
   LS.set("sel", sid);
+  toParent({ t: "sel", sid });
+  applyOpts(sid);
+  renderProgressBtn();
   if (S.es) { S.es.close(); S.es = null; }        // 読み込みを待つあいだに前の会話のイベント（確認カードなど）が混ざらないように
   S.entries = []; S.offset = 0; S.meta = {}; S.truncated = false; S.run = null; S.cprompt = null;
   $("#empty").hidden = true;
@@ -2263,6 +2633,7 @@ async function select(sid, keepState) {
     S.meta = r.meta || {};
     S.truncated = !!r.truncated;
     S.run = r.run || null;
+    applyOpts(sid, S.meta.cur_model, S.run); // 会話のモデルが分かったので入力欄に出し直す
   } catch (e) {
     if (S.sel !== sid) return;
     toast(e.message);
@@ -2277,8 +2648,13 @@ async function select(sid, keepState) {
 
 function move(delta) {
   if (!S.order.length) return;
-  let i = S.order.indexOf(S.sel);
-  i = i < 0 ? 0 : (i + delta + S.order.length) % S.order.length;
+  const other = (sid) => !EMBED && typeof pnShowing === "function" && pnShowing(sid, PN.panes[0]);   // 2 枠目以降で出している会話は飛ばす
+  let i = S.order.indexOf((typeof paneCurSid === "function" && paneCurSid()) || S.sel);
+  for (let n = 0; n < S.order.length; n++) {
+    i = i < 0 ? 0 : (i + delta + S.order.length) % S.order.length;
+    if (!other(S.order[i])) break;
+  }
+  if (other(S.order[i])) return;
   select(S.order[i]);
   const el = $(`#list .item[data-sid="${CSS.escape(S.order[i])}"]`);
   if (el) el.scrollIntoView({ block: "nearest" });
@@ -2319,7 +2695,8 @@ function menuItems(sid) {
   const cwd = it.cwd || (sid === S.sel ? S.meta.cwd : "") || (job && job.cwd) || "";
   const agent = it.agent || (job && job.name) || "";
   const list = [
-    { label: "名前を変える", act: () => (S.sel === sid ? startRename() : select(sid).then(startRename)) },
+    { label: "名前を変える", act: () => { if (typeof paneShowMain === "function") paneShowMain(); return S.sel === sid ? startRename() : select(sid).then(startRename); } },
+    { label: "タイトルを作り直す", act: () => api("/api/retitle", { sid }).then(() => toast("タイトルを作っている（数秒）"), (e) => toast(e.message)) },
     "-",
     { label: "セッション ID をコピー", val: sid.slice(0, 8) + "…", act: () => copy(sid, "セッション ID") },
   ];
@@ -2423,6 +2800,7 @@ function endNewChat() {
 }
 async function startNewChat(folder = "") {
   if (typeof folder !== "string") folder = "";   // ボタンの click イベントが渡ってきたとき
+  if (typeof paneShowMain === "function") paneShowMain();   // 閉じている1枠目を戻す
   if (S.newChat) { if (folder) setNewPath(short(folder)); $("#input").focus(); return; }
   if (draftTimer) flushDraft();       // 打ちかけの下書きを、移る前の会話に残す
   askHide();
@@ -2432,7 +2810,9 @@ async function startNewChat(folder = "") {
   S.sel = "";
   LS.set("sel", "");
   S.entries = []; S.offset = 0; S.meta = {}; S.truncated = false; S.run = null; S.cprompt = null;
+  renderCtx();
   S.newChat = true;
+  renderProgressBtn();
   $("#empty").hidden = true;
   $("#chat").hidden = false;
   $("#pin").hidden = true;
@@ -2443,7 +2823,9 @@ async function startNewChat(folder = "") {
   $("#live").innerHTML = "";
   $("#h-title").textContent = "新しい会話";
   $("#h-dot").className = `dot ${dotClass(false, false)}`;
+  S.applyingOpts = true;
   ["#model", "#effort"].forEach((id) => { const el = $(id); el.value = id === "#model" ? S.defModel || "" : S.defEffort || ""; el.dispatchEvent(new Event("change", { bubbles: true })); });
+  S.applyingOpts = false;
   $("#nb-name").value = "";
   $("#input").value = S.drafts.new || "";
   autosize();
@@ -2501,28 +2883,39 @@ function renderNewCands() {
     return `<button type="button" class="${f === cur ? "sel" : ""}" data-folder="${esc(f)}"><span class="nb-n">${esc(name)}</span><span class="nb-p">${esc(short(f.slice(0, i)) || "/")}</span></button>`;
   }).join("");
 }
+// 質問モード: フォルダ選びの画面は出さず、入力欄だけの新しい会話にする。フォルダは ~/question 固定
+function startQuestion() {
+  startNewChat(Q_FOLDER);   // 最初の await までは同期で動くので、続けて見た目を直せる
+  $("#newbox").hidden = true;
+  $("#scroller").hidden = false;
+  $("#h-title").textContent = "質問";
+  $("#input").value = "";
+  autosize();
+}
 async function sendNew(text, imgs) {
   if (!text) { toast("最初の指示を書いて"); return; }
   clearTimeout(NEW.timer);
   await newLs($("#nb-path").value);          // 打った直後でも、送る時点の欄で確かめる
   if (!NEW.ok) { toast("このフォルダは無い"); $("#nb-path").focus(); return; }
-  const split = S.split, zukai = S.zukai;
-  const body = (zukai ? ZUKAI_PREFIX : "") + (split ? splitPrefix(split) : "") + text;
+  const split = S.split, zukai = S.zukai, progress = progressOn("new");
+  const body = (progress ? progressPrefix("") : "") + (zukai ? ZUKAI_PREFIX : "") + (split ? splitPrefix(split) : "") + text;
   S.sending = true;
   updateComposer();
+  const model = $("#model").value, effort = $("#effort").value;
   try {
-    const r = await api("/api/new", { cwd: NEW.full, text: body, name: $("#nb-name").value.trim(), model: $("#model").value, effort: $("#effort").value,
+    const r = await api("/api/new", { cwd: NEW.full, text: body, name: $("#nb-name").value.trim(), model, effort,
                                       images: imgs.map(({ media_type, data }) => ({ media_type, data })) });
     if (typeof todoLinkCreated === "function") todoLinkCreated(r.sid, body);   // Todo から始めた会話なら、その項目に紐づける（todolink.js）
-    LS.set("lastFolder", NEW.full);
-    delete S.drafts.new;
-    LS.set("drafts", S.drafts);
+    if (!QMODE) { LS.set("lastFolder", NEW.full); delete S.drafts.new; LS.set("drafts", S.drafts); }
     delete S.attachBy.new;
     $("#input").value = "";
     if (split) setSplit("");
-    if (zukai) setZukai(false);
+    if (zukai) { setZukai(false); zukaiStarted(); }
+    if (progress) { progressMap()[r.sid] = 1; delete progressMap().new; LS.set("progress", progressMap()); }   // 新しい会話でのオンは、できた会話へ引き継ぐ
+    // 新しい会話の画面で選んだモデル・effort を、できた会話の選択として引き継ぐ（モデルは指定したときだけ）
+    (S.optBy ||= {})[r.sid] = { effort, ...(model && { model }) };
     await select(r.sid, true);
-    S.optimistic = [{ text: body, images: imgs.map((i) => i.url), at: Date.now() }];
+    S.optimistic = [optimisticOf(body, imgs.map((i) => i.url))];
     renderLive();
   } catch (e) {
     toast(e.message);
@@ -2548,16 +2941,18 @@ const MODEL_CHOICES = [["", "Claude の設定に従う"], ["opus", "Opus"], ["so
 // ---------------------------------------------------------------- つなぎこみ
 
 // ---- Todo（自分用のメモ）。サイドバーの一番上のバーで開閉する。日付ごとに持ち、2日分（既定は今日と明日）を並べて出す。保存先はこのブラウザの localStorage ----
-const TODO = { items: [], open: true, noteId: null, noteAt: 0, edit: new Set(), drafts: {}, off: 0, day: "" };   // edit: 編集状態の日（追加の欄が出て名前を直接書き換えられる）、drafts: 日ごとの追加欄の書きかけ   // off: 今日から数えた、左に出す日の位置（0 なら今日と明日）
+const TODO = { items: [], daily: [], open: true, noteId: null, noteAt: 0, noteStub: null, edit: new Set(), drafts: {}, off: 0, day: "" };   // edit: 編集状態の日（追加の欄が出て名前を直接書き換えられる）、drafts: 日ごとの追加欄の書きかけ   // off: 今日から数えた、左に出す日の位置（0 なら今日と明日）
 const DOW = "日月火水木金土";
 const TODO_DEL = '<svg viewBox="0 0 20 20" width="13" height="13" aria-hidden="true"><path d="M5.5 5.5l9 9M14.5 5.5l-9 9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
 const TODO_COPY = '<svg viewBox="0 0 20 20" width="13" height="13" aria-hidden="true"><rect x="7.5" y="7.5" width="8" height="8" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M12.5 7.5v-1a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v4a2 2 0 0 0 2 2h1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
+const TODO_LINK = '<svg viewBox="0 0 20 20" width="13" height="13" aria-hidden="true"><path d="M8.5 11.5a3 3 0 0 0 4.2 0l2.6-2.6a3 3 0 0 0-4.2-4.2l-.9.9M11.5 8.5a3 3 0 0 0-4.2 0l-2.6 2.6a3 3 0 0 0 4.2 4.2l.9-.9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
 const TODO_PENCIL = '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const TODO_PREV = '<svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M12.5 4.5 7 10l5.5 5.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const TODO_NEXT = '<svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M7.5 4.5 13 10l-5.5 5.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const TODO_FOLD = '<svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M5 12.5l5-5 5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const TODO_SWEEP = '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M4 7h16M9 7V4.5h6V7M6.5 7l.8 12.5h9.4L17.5 7M10 11v5M14 11v5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const TODO_NOTE = '<svg viewBox="0 0 20 20" width="12" height="12" aria-hidden="true"><path d="M4 5.5h12M4 10h12M4 14.5h7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>';
+const TODO_REPEAT = '<svg viewBox="0 0 20 20" width="12" height="12" aria-hidden="true"><path d="M4 9.5V8a3 3 0 0 1 3-3h8M12.5 2.5 15 5l-2.5 2.5M16 10.5V12a3 3 0 0 1-3 3H5M7.5 17.5 5 15l2.5-2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const TODO_CHECK ='<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const todoId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 
@@ -2574,6 +2969,16 @@ function dayName(k) {
   return { "-2": "一昨日", "-1": "昨日", "0": "今日", "1": "明日", "2": "明後日" }[diff] || "";
 }
 
+// Todo に付ける URL。http / https だけ・空白なし・2000文字まで。scheme を省いて「example.com/x」と入れたら https:// を補う
+function todoUrlOk(u) {
+  if (!u || u.length > 2000 || /[\s\u0000-\u001f\u007f]/.test(u)) return false;
+  try { const x = new URL(u); return (x.protocol === "http:" || x.protocol === "https:") && !!x.hostname; } catch { return false; }
+}
+function todoUrlNormalize(v) {
+  v = (v || "").trim();
+  if (v && !/^[a-z][a-z0-9+.-]*:/i.test(v) && /^[^\s/]+\.[^\s/]+/.test(v)) v = "https://" + v;
+  return v;
+}
 function todoLoad() {
   const v = LS.get("todos", []), t = todayKey();
   let fixed = false;
@@ -2584,11 +2989,50 @@ function todoLoad() {
       if (!ok) fixed = true;
       const o = { id: x.id, text: x.text, done: !!x.done, date: ok ? x.date : t };   // 日付が無い古い項目は今日のものにする
       if (typeof x.note === "string" && x.note) o.note = x.note;
+      if (typeof x.url === "string" && todoUrlOk(x.url)) o.url = x.url;   // 吹き出しで付けた URL（http / https のみ）
+      if (o.url && typeof x.urlTitle === "string" && x.urlTitle) o.urlTitle = x.urlTitle.slice(0, 60);   // リンクの表示名（なければホスト名）
+      if (typeof x.noteDay === "string" && /^\d{4}-\d{2}-\d{2}$/.test(x.noteDay)) o.noteDay = x.noteDay;   // メモに最後に書いた日
+      if (typeof x.daily === "string" && x.daily) o.daily = x.daily;   // 毎日くり返す項目の元（TODO.daily）の id
       return o;
     });
   if (fixed) todoSave();
 }
 function todoSave() { LS.set("todos", TODO.items); }
+
+// 毎日くり返す項目の元。{ id, text, last }（last: 最後に一覧へ入れた日。同じ日に2回入れない・消した項目を戻さないため）
+function todoDailyLoad() {
+  const v = LS.get("todoDaily", []);
+  TODO.daily = (Array.isArray(v) ? v : []).filter((x) => x && typeof x.id === "string" && typeof x.text === "string" && /^\d{4}-\d{2}-\d{2}$/.test(x.last || ""));
+}
+function todoDailySave() { LS.set("todoDaily", TODO.daily); }
+const todoIsDaily = (it) => !!(it && it.daily && TODO.daily.some((d) => d.id === it.daily));
+// 毎日の項目の名前を直したら、次の日からの名前も変える
+function todoDailyRename(it) {
+  const d = it && it.daily && TODO.daily.find((x) => x.id === it.daily);
+  if (d && d.text !== it.text) { d.text = it.text; todoDailySave(); }
+}
+
+// 日付が変わったときの持ち越し。前の日までに終わらなかった項目を今日へ移し、毎日の項目を今日の分だけ先頭に入れる。
+// 毎日の項目は今日の分が新しく入るので、前の日の終わらなかった分は移さない（2つにならないように）。
+// 別の窓や枠も同じことをするので、直前に保存済みの中身を読み直してから行う（何度呼んでも結果は同じ）
+function todoRollover() {
+  todoLoad(); todoDailyLoad();
+  const t = todayKey();
+  let moved = false, added = false;
+  for (const x of TODO.items) {
+    if (x.done || x.date >= t || todoIsDaily(x)) continue;
+    x.date = t; moved = true;
+  }
+  const fresh = [];
+  for (const d of TODO.daily) {
+    if (d.last >= t) continue;
+    d.last = t; added = true;
+    if (!TODO.items.some((x) => x.daily === d.id && x.date === t)) fresh.push({ id: todoId(), text: d.text, done: false, date: t, daily: d.id });
+  }
+  if (fresh.length) TODO.items = [...fresh, ...TODO.items];
+  if (added) todoDailySave();
+  if (moved || fresh.length) todoSave();
+}
 
 // 畳んでいるときは上のバーだけ、開いているときは下のカードだけを見せる（開くとバーは隠れ、閉じるとカードが隠れる）
 function todoSetOpen(on) {
@@ -2614,7 +3058,7 @@ function todoDay(k, today, first) {
     const text = editing
       ? `<input class="todo-name" data-id="${esc(x.id)}" value="${esc(x.text)}" maxlength="200" autocomplete="off" spellcheck="false" aria-label="名前を直す">`
       : `<span class="todo-text">${esc(x.text)}</span>`;
-    return `<li class="todo-item${x.done ? " done" : ""}" data-id="${esc(x.id)}"${editing ? "" : ' draggable="true"'}><input type="checkbox"${x.done ? " checked" : ""} aria-label="完了">${text}${x.note && !editing ? `<span class="todo-note-mark">${TODO_NOTE}</span>` : ""}${editing ? `<span class="todo-acts">${x.done ? "" : `<button type="button" class="icon-btn todo-act todo-copy" aria-label="${tip}">${TODO_COPY}</button>`}<button type="button" class="icon-btn todo-act todo-del" aria-label="消す">${TODO_DEL}</button></span>` : ""}</li>`;   // 複製と消すは編集状態のときだけ（普段は出さず、幅も取らない）
+    return `<li class="todo-item${x.done ? " done" : ""}" data-id="${esc(x.id)}"${editing ? "" : ' draggable="true"'}><input type="checkbox"${x.done ? " checked" : ""} aria-label="完了">${text}${todoIsDaily(x) && !editing ? `<span class="todo-note-mark todo-daily-mark" aria-label="繰り返し">${TODO_REPEAT}</span>` : ""}${editing ? `<span class="todo-acts">${x.done ? "" : `<button type="button" class="icon-btn todo-act todo-copy" aria-label="${tip}">${TODO_COPY}</button>`}<button type="button" class="icon-btn todo-act todo-del" aria-label="消す">${TODO_DEL}</button></span>` : ""}</li>`;   // 複製と消すは編集状態のときだけ（普段は出さず、幅も取らない）
   }).join("");
   const add = editing ? `<div class="todo-add"><input class="todo-in" data-date="${k}" value="${esc(TODO.drafts[k] || "")}" autocomplete="off" spellcheck="false" maxlength="200" placeholder="やることを追加" aria-label="${esc(label)}にやることを追加"></div>` : "";
   const tipEdit = editing ? "編集を終える" : "編集";
@@ -2645,7 +3089,7 @@ function renderTodo() {
   const ae = document.activeElement, mine = ae && body.contains(ae);
   const ctl = mine && ["todo-prev", "todo-today", "todo-next"].find((c) => ae.classList.contains(c));
   const focus = mine && ae.classList.contains("todo-in") ? { add: ae.dataset.date } : mine && ae.classList.contains("todo-name") ? { name: ae.dataset.id } : ctl ? { ctl } : null;
-  body.innerHTML = [left, addDays(left, 1)].map((k, i) => todoDay(k, today, i === 0)).join("");
+  body.innerHTML = todoDay(left, today, true);   // 見ている日だけ（次の日へは右クリックの「次の日に送る」で移す）
   if (typeof todoLinkDecorate === "function") todoLinkDecorate(body);   // 会話に紐づいた項目に印を付ける（todolink.js）
   if (TODO.noteId) placeTodoNote();   // 並びが変わっても、開いているメモの吹き出しは項目についていく
   if (focus && focus.ctl) { (body.querySelector("." + focus.ctl) || body.querySelector(".todo-next")).focus({ preventScroll: true }); return; }   // 今日に戻ると「今日」ボタンは消える
@@ -2658,10 +3102,25 @@ const todoTyping = () => !$("#dlg-todo").hidden || (document.activeElement && $(
 
 // ---- 項目のメモ。項目をクリックすると、その項目のすぐ右に吹き出しのように開き、書いたぶんは自動で保存する（名前も上の欄で直せる）
 const todoNoteItem = () => (TODO.noteId ? TODO.items.find((x) => x.id === TODO.noteId) : null);   // 別の窓で読み込み直されても、最新の項目を引く
+// メモの日付見出し。その日に初めて書くとき、メモの末尾に「【12/3（木）】」を足してから書き始める（何日の記録か分かるように）
+const todoNoteHead = (k) => `【${dayDate(k)}】\n`;
+// 開いたときに足した見出しの後ろに何も書かずに閉じたら、見出しを取り除く（見ただけで見出しが増えないように）
+function todoNoteStripStub() {
+  const st = TODO.noteStub;
+  TODO.noteStub = null;
+  const it = st && TODO.items.find((x) => x.id === st.id);
+  if (!it) return;
+  const v = $("#tn-note").value;
+  if (!v.endsWith(st.head)) return;
+  const rest = v.slice(0, v.length - st.head.length).replace(/\n+$/, "");
+  if (rest) it.note = rest; else delete it.note;
+  if (st.prevDay) it.noteDay = st.prevDay; else delete it.noteDay;
+  todoSave();
+}
 function openTodoNote(id) {
   const it = TODO.items.find((x) => x.id === id);
   if (!it) return;
-  if (TODO.noteId) todoNoteCommitTitle();   // 別の項目のメモを開いていたら、その名前を確定してから移る
+  if (TODO.noteId) { todoNoteCommitTitle(); todoUrlConfirm(true); todoNoteStripStub(); }   // 別の項目のメモを開いていたら、その名前を確定し、書かなかった見出しを取り除いてから移る
   
   TODO.noteId = id;
   TODO.noteAt = performance.now();
@@ -2669,6 +3128,14 @@ function openTodoNote(id) {
   $("#tn-title").value = it.text;
   const note = $("#tn-note");
   note.value = it.note || "";
+  const t = todayKey();
+  if (it.noteDay !== t) {   // 今日まだ書いていなければ、今日の見出しを末尾に用意しておく
+    const head = todoNoteHead(t);
+    note.value = (note.value ? note.value.replace(/\n+$/, "") + "\n\n" : "") + head;
+    TODO.noteStub = { id, head, prevDay: it.noteDay || "" };
+  }
+  $("#tn-daily").checked = todoIsDaily(it);
+  todoUrlShow(it);
   if (typeof todoLinkNote === "function") todoLinkNote(it);   // 紐づいた会話と「会話を始める」（todolink.js）
   $("#dlg-todo").hidden = false;
   placeTodoNote();
@@ -2695,15 +3162,61 @@ function placeTodoNote() {
   pop.style.top = `${top}px`;
   pop.style.setProperty("--ty", `${Math.min(Math.max(18, cy - top), Math.max(18, h - 18))}px`);
 }
+// リンクは「タイトル（なければホスト名）」のボタンで見せ、URL そのものは出さない。押すと別タブで開く。鉛筆を押すと、タイトルと URL を直す欄が開く
+function todoUrlName(it) {
+  if (it.urlTitle) return it.urlTitle;
+  try { return new URL(it.url).hostname.replace(/^www\./, ""); } catch { return it.url; }
+}
+function todoUrlShow(it) {
+  const go = $("#tn-url-go"), ed = $("#tn-url-edit");
+  go.hidden = !it.url;
+  go.title = it.url || "";
+  $("#tn-url-name").textContent = it.url ? todoUrlName(it) : "";
+  ed.className = it.url ? "tn-url-edit icon-btn" : "tn-url-edit add";
+  ed.innerHTML = it.url ? TODO_PENCIL : `${TODO_LINK}<span>リンクを追加</span>`;
+  ed.setAttribute("aria-label", it.url ? "リンクを編集" : "リンクを追加");
+  $("#tn-url-form").hidden = true;
+  $("#tn-url-view").hidden = false;
+}
+function todoUrlFormOpen() {
+  const it = todoNoteItem();
+  if (!it) return;
+  $("#tn-url-title").value = it.urlTitle || "";
+  $("#tn-url-in").value = it.url || "";
+  $("#tn-url-view").hidden = true;
+  $("#tn-url-form").hidden = false;
+  placeTodoNote();
+  (it.url ? $("#tn-url-title") : $("#tn-url-in")).focus();
+}
+// 確定。URL を空にして確定するとリンクを外す。ok=false のときは欄を開いたまま直させる
+function todoUrlConfirm(quiet = false) {
+  const it = todoNoteItem();
+  if (!it || $("#tn-url-form").hidden) return true;
+  const v = todoUrlNormalize($("#tn-url-in").value), title = $("#tn-url-title").value.trim().slice(0, 60);
+  if (v.length > 2000) { if (!quiet) toast("URL が長すぎる（2000文字まで）"); return false; }
+  if (v && !todoUrlOk(v)) { if (!quiet) toast("URL が正しくない"); return false; }
+  if (v) { it.url = v; if (title) it.urlTitle = title; else delete it.urlTitle; } else { delete it.url; delete it.urlTitle; }
+  todoSave();
+  todoUrlShow(it);
+  placeTodoNote();
+  return true;
+}
+function todoUrlCancel() {
+  const it = todoNoteItem();
+  if (it) todoUrlShow(it);
+  placeTodoNote();
+}
 function todoNoteCommitTitle() {
   const it = todoNoteItem(), inp = $("#tn-title"), v = inp.value.trim();
   if (!it) return;
-  if (v && v !== it.text) { it.text = v; todoSave(); renderTodo(); }   // 一覧の名前もその場で変わる
+  if (v && v !== it.text) { it.text = v; todoSave(); todoDailyRename(it); renderTodo(); }   // 一覧の名前もその場で変わる
   inp.value = it.text;   // 空にしたときは元のまま
 }
 function closeTodoNote(refocus = true) {
   if ($("#dlg-todo").hidden) return;
   todoNoteCommitTitle();
+  todoUrlConfirm(true);   // 書きかけは、URL として正しければ確定する。直っていなければ捨てる
+  todoNoteStripStub();
   const id = TODO.noteId;
   TODO.noteId = null;
   $("#dlg-todo").hidden = true;
@@ -2714,12 +3227,34 @@ function closeTodoNote(refocus = true) {
 }
 
 function wireTodo() {
-  todoLoad();
+  todoRollover();
   renderTodo();
   const body = $("#todo-body");
   const itemOf = (el) => { const li = el.closest(".todo-item"); return li ? TODO.items.find((x) => x.id === li.dataset.id) : null; };
   const change = () => { todoSave(); renderTodo(); };
   const pencil = () => body.querySelector(".todo-edit-btn");
+  // 下端のつまみ: 上下にドラッグで高さを変えて覚える（ade:todoH）。ダブルクリックで中身に合わせた高さに戻す
+  const grip = $("#todo-grip"), TODO_H = "ade:todoH";
+  const setH = (h) => {
+    if (h) { body.style.height = `${Math.round(h)}px`; body.classList.add("sized"); }
+    else { body.style.height = ""; body.classList.remove("sized"); }
+    if (TODO.noteId) placeTodoNote();
+  };
+  setH(Number(localStorage.getItem(TODO_H)) || 0);
+  grip.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const y0 = e.clientY, h0 = body.getBoundingClientRect().height;
+    grip.setPointerCapture(e.pointerId); grip.classList.add("dragging"); document.body.classList.add("todo-resizing");
+    const move = (ev) => setH(Math.max(60, Math.min(innerHeight * 0.8, h0 + ev.clientY - y0)));
+    const up = () => {
+      grip.removeEventListener("pointermove", move); grip.removeEventListener("pointerup", up); grip.removeEventListener("pointercancel", up);
+      grip.classList.remove("dragging"); document.body.classList.remove("todo-resizing");
+      if (body.style.height) localStorage.setItem(TODO_H, String(parseInt(body.style.height, 10)));
+    };
+    grip.addEventListener("pointermove", move); grip.addEventListener("pointerup", up); grip.addEventListener("pointercancel", up);
+  });
+  grip.addEventListener("dblclick", () => { localStorage.removeItem(TODO_H); setH(0); });
   // メモの吹き出し: 書いたら自動で保存。閉じるのは×・もう一度同じ項目を押す・外側を押す・Esc。別の項目を押すとそちらに移る
   $("#dlg-todo").addEventListener("click", (e) => { if (e.target.closest("[data-close]")) closeTodoNote(); });
   document.addEventListener("mousedown", (e) => {
@@ -2734,10 +3269,36 @@ function wireTodo() {
     const it = todoNoteItem();
     if (!it) return;
     const v = $("#tn-note").value;
-    if (v) it.note = v; else delete it.note;
+    if (v) { it.note = v; it.noteDay = todayKey(); } else delete it.note;
     todoSave();
   });
   $("#tn-title").addEventListener("change", todoNoteCommitTitle);
+  $("#tn-url-edit").addEventListener("click", todoUrlFormOpen);
+  $("#tn-url-ok").addEventListener("click", () => { if (todoUrlConfirm()) $("#tn-note").focus(); });
+  $("#tn-url-cancel").addEventListener("click", todoUrlCancel);
+  $("#tn-url-form").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); if (todoUrlConfirm()) $("#tn-note").focus(); }
+  });
+  $("#tn-url-go").addEventListener("click", () => {
+    const it = todoNoteItem();
+    if (it?.url && todoUrlOk(it.url)) window.open(it.url, "_blank", "noopener,noreferrer");
+  });
+  // 「毎日くり返す」: オンにすると次の日から毎日、同じ名前の項目が今日の先頭に入る。オフにすると次の日から入らない（今ある項目は残る）
+  $("#tn-daily").addEventListener("change", (e) => {
+    const it = todoNoteItem();
+    if (!it) return;
+    todoNoteCommitTitle();
+    if (e.target.checked) {
+      const t = todayKey(), d = { id: todoId(), text: it.text, last: it.date > t ? it.date : t };
+      TODO.daily.push(d);
+      it.daily = d.id;
+    } else {
+      const id = it.daily;
+      TODO.daily = TODO.daily.filter((d) => d.id !== id);
+      TODO.items.forEach((x) => { if (x.daily === id) delete x.daily; });
+    }
+    todoDailySave(); todoSave(); renderTodo();
+  });
   $("#tn-title").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); todoNoteCommitTitle(); $("#tn-note").focus(); }
   });
@@ -2756,7 +3317,7 @@ function wireTodo() {
       if (!it) return;
       if (v) it.text = v;
       e.target.value = it.text;
-      todoSave();
+      todoSave(); todoDailyRename(it);
       return;
     }
     const it = e.target.type === "checkbox" ? itemOf(e.target) : null;
@@ -2794,7 +3355,7 @@ function wireTodo() {
       const it = itemOf(t), to = it && addDays(it.date, 1);
       if (!it) return;
       if (TODO.items.some((x) => x.date === to && !x.done && x.text === it.text)) { toast(`${dayName(to) || dayDate(to)}にもう入ってる`); return; }
-      TODO.items.push({ id: todoId(), text: it.text, done: false, date: to, ...(it.note ? { note: it.note } : {}) });   // メモも一緒に写す
+      TODO.items.push({ id: todoId(), text: it.text, done: false, date: to, ...(it.note ? { note: it.note, ...(it.noteDay ? { noteDay: it.noteDay } : {}) } : {}), ...(it.url ? { url: it.url, ...(it.urlTitle ? { urlTitle: it.urlTitle } : {}) } : {}) });   // メモとリンクも一緒に写す
       change();
     } else if (t.closest(".todo-del")) {
       const it = itemOf(t);
@@ -2806,6 +3367,19 @@ function wireTodo() {
       if (TODO.noteId !== li.dataset.id) openTodoNote(li.dataset.id);
       else if (performance.now() - TODO.noteAt > 400) closeTodoNote();   // 開いている項目をもう一度押すと閉じる（開いた直後のダブルクリックは無視）
     }
+  });
+  // 項目の右クリック: 未完了の項目を次の日へ送る（日付を1日進める。元の日には残さない）
+  body.addEventListener("contextmenu", (e) => {
+    const it = itemOf(e.target);
+    if (!it || it.done || e.target.closest("input:not([type=checkbox])")) return;
+    e.preventDefault();
+    const to = addDays(it.date, 1), name = dayName(to) || dayDate(to);
+    showMenu([{ label: "次の日に送る", act: () => {
+      if (TODO.noteId === it.id) closeTodoNote();
+      it.date = to;
+      change();
+      toast(`${name}に送った`);
+    } }], e.clientX, e.clientY, { kind: "todo" });
   });
   // 追加の欄: Enter で足して、欄は残るので次々打てる。Esc で編集を終える（見えている日すべての書きかけは捨てる）
   body.addEventListener("input", (e) => { if (e.target.classList.contains("todo-in")) TODO.drafts[e.target.dataset.date] = e.target.value; });
@@ -2886,9 +3460,9 @@ function wireTodo() {
   });
   // 別の窓で変えたら、こちらにも反映する。日付をまたいだら今日の位置を取り直す
   window.addEventListener("storage", (e) => {
-    if (e.key === "ade:todos" && !todoTyping()) { todoLoad(); renderTodo(); }
+    if ((e.key === "ade:todos" || e.key === "ade:todoDaily") && !todoTyping()) { todoLoad(); todoDailyLoad(); renderTodo(); }
   });
-  setInterval(() => { if (todayKey() !== TODO.day && !todoTyping()) renderTodo(); }, 30000);
+  setInterval(() => { if (todayKey() !== TODO.day && !todoTyping()) { todoRollover(); renderTodo(); } }, 30000);
 }
 
 function wire() {
@@ -2945,11 +3519,22 @@ function wire() {
     const it = e.target.closest(".item");
     if (!it) return;
     if (!it.dataset.sid) { toast("このセッションの会話ファイルは分からない"); return; }
+    if (typeof paneReveal === "function" && paneReveal(it.dataset.sid)) {   // ほかの枠で出している会話は、その枠へ移る（同じ会話を 2 つ出さない。panes.js）
+      if (e.currentTarget.id === "hd-list") closeHidden(false);
+      return;
+    }
+    if (typeof paneRoute === "function" && paneRoute(it.dataset.sid)) return;   // 2枠目以降を選んでいれば、その枠に入れる（panes.js）
     select(it.dataset.sid);
     if (e.currentTarget.id === "hd-list") closeHidden(false);  // 非表示のダイアログからは、開いたらダイアログを閉じて会話を見せる
   };
   const inbox = $("#inbox");
-  inbox.addEventListener("click", (e) => { const o = e.target.closest(".orb"); if (o) { setPeek(""); select(o.dataset.orb); } });
+  inbox.addEventListener("click", (e) => {
+    const o = e.target.closest(".orb");
+    if (!o) return;
+    setPeek("");
+    if (typeof paneReveal === "function" && paneReveal(o.dataset.orb)) return;   // ほかの枠で出していれば、その枠へ
+    select(o.dataset.orb);
+  });
   inbox.addEventListener("mouseover", (e) => { const o = e.target.closest(".orb"); if (o && !o.classList.contains("out")) setPeek(o.dataset.orb); });
   inbox.addEventListener("mouseleave", () => setPeek(""));
   inbox.addEventListener("focusin", (e) => { const o = e.target.closest(".orb"); if (o) setPeek(o.dataset.orb); });
@@ -2959,6 +3544,20 @@ function wire() {
   $("#log").addEventListener("click", (e) => {
     const cp = e.target.closest(".copy");
     if (cp) { copy(cp.parentElement.querySelector("code").textContent, "コード"); return; }
+    const rw = e.target.closest("[data-rw]");
+    if (rw) { rewindTo(rw.dataset.rw); return; }
+    const tf = e.target.closest("[data-tool-for]");
+    if (tf) {   // 返答の左のスパナ。文の前（上）と後（下）のツールのかたまりをまとめて開閉する
+      const ids = tf.dataset.toolFor.split(" ");
+      const open = !S.open.has(ids[0]);
+      for (const id of ids) if (open) S.open.add(id); else S.open.delete(id);
+      const say = tf.parentElement;
+      say.classList.toggle("tools-open", open);
+      for (const sib of [say.previousElementSibling, say.nextElementSibling]) {
+        if (ids.includes(sib?.querySelector(":scope > [data-tool]")?.dataset.tool)) sib.classList.toggle("open", open);
+      }
+      return;
+    }
     const row = e.target.closest(".tool-row");
     if (row) {
       const id = row.dataset.tool;
@@ -3027,7 +3626,10 @@ function wire() {
   S.defEffort = defEffort;
   const setEffort = (v) => { defEffort = S.defEffort = v; LS.set("defaultEffort", v); $("#effort").value = v; };
   $("#effort").value = defEffort;
-  ["#model", "#effort"].forEach((id) => $(id).addEventListener("change", updateComposer));
+  ["#model", "#effort"].forEach((id) => $(id).addEventListener("change", () => {
+    if (S.sel && !S.newChat && !S.applyingOpts) (S.optBy ||= {})[S.sel] = { model: $("#model").value, effort: $("#effort").value };
+    updateComposer();
+  }));
   setSplit("");
   renderSplitBtns();
   document.querySelectorAll(".tg[data-split]").forEach((b) => {
@@ -3053,19 +3655,24 @@ function wire() {
   });
   setZukai(false);
   $("#btn-zukai").addEventListener("click", () => setZukai(!S.zukai));
+  $("#btn-progress").addEventListener("click", () => setProgress(!progressOn(S.newChat ? "" : S.sel)));
+  renderProgressBtn();
   $("#zk-btn").addEventListener("click", openZukaiMenu);
   $("#zk-menu").addEventListener("click", (e) => {
     const x = e.target.closest("button[data-zk]");
     if (!x) return;
-    window.open(`/zukai/${encodeURIComponent(x.dataset.zk)}`, "_blank", "noopener");
+    const it = ZK.items.find((i) => i.name === x.dataset.zk);
+    if (it) zpShow(it);   // 図解の枠に出す（別のタブは枠の右上から）
     closeZukaiMenu();
   });
   document.addEventListener("mousedown", (e) => { if (!e.target.closest("#zk-menu, #zk-btn")) closeZukaiMenu(); });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeZukaiMenu(); });
   window.addEventListener("blur", closeZukaiMenu);
-  loadZukai();
-  setInterval(() => { if (!document.hidden) loadZukai(); }, 15000);
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) loadZukai(); });
+  if (!EMBED) {
+    loadZukai();
+    setInterval(() => { if (!document.hidden) loadZukai(); }, 5000);   // ADE の会話で作った図をすぐ枠に出すため短め（一覧を読むだけ）
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) loadZukai(); });
+  }
   document.addEventListener("mousedown", (e) => { if (!e.target.closest("#split-menu, .tgd, #btn-model")) closeSplitMenu(); });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeSplitMenu(); });
   window.addEventListener("blur", closeSplitMenu);
@@ -3145,9 +3752,17 @@ function wire() {
   $("#lg-send").addEventListener("click", sendLoginCode);
   $("#lg-code").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) sendLoginCode(); });
   initSide();
-  loadUsage();
-  setInterval(() => { if (!document.hidden) loadUsage(); }, 60000);
-  window.addEventListener("focus", () => loadUsage());
+  if (!EMBED) {
+    loadUsage();
+    setInterval(() => { if (!document.hidden) loadUsage(); }, 30000);
+    window.addEventListener("focus", () => loadUsage());
+    loadLocalLoad();
+    setInterval(() => { if (!document.hidden) loadLocalLoad(); }, 5000);
+    window.addEventListener("focus", () => loadLocalLoad());
+  } else {
+    // 埋め込みの窓は usage を読まないので、ローカルモデルの選択肢だけ取ってくる
+    api("/api/local-model").then((u) => { S.localModel = u.local_model || null; syncLocalOption(); }).catch(() => {});
+  }
 
   let theme = LS.get("theme", "auto");
   applyTheme(theme);
@@ -3239,8 +3854,10 @@ function wire() {
   }, true);
 
   document.addEventListener("keydown", (e) => {
+    if (QMODE && e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "q") { e.preventDefault(); toParent({ t: "qnew" }); return; }   // 小窓の中から新しい質問へ（qwin.js が受ける）
+    if (QMODE && e.altKey && (e.key.toLowerCase() === "n" || e.key === "ArrowUp" || e.key === "ArrowDown")) return;   // 小窓の中では会話を移らない
     if (e.key === "Escape" && !$("#dlg-confirm").hidden) { $("#dlg-confirm")._cancel(); return; }
-    if (e.key === "Escape" && !$("#dlg-todo").hidden) { if (!e.isComposing) closeTodoNote(); return; }
+    if (e.key === "Escape" && !$("#dlg-todo").hidden) { if (!e.isComposing) { if (!$("#tn-url-form").hidden) todoUrlCancel(); else closeTodoNote(); } return; }   // リンクを直している最中の Esc は、その欄だけ閉じる
     if (e.key === "Escape" && !$("#lightbox").hidden) { closeLightbox(); return; }
     if (e.key === "Escape" && btwEscTarget()) { if (!e.isComposing && e.keyCode !== 229) closeBtw(); return; }
     if (e.key === "Escape" && !$("#ask").hidden) { askHide(); return; }
@@ -3266,9 +3883,29 @@ async function boot() {
   } catch (e) {
     toast(e.message);
   }
+  if (EMBED) {
+    // 親から会話を切り替える。触られたら親に知らせて、その枠を選んでいることにする
+    window.addEventListener("message", (e) => {
+      if (e.origin !== location.origin || e.source !== parent || !e.data || !e.data.ade) return;
+      if (e.data.t === "select" && e.data.sid && e.data.sid !== S.sel) select(e.data.sid);
+      if (e.data.t === "align") {
+        const v = Number(e.data.v), h = document.documentElement;
+        if (v > 0 && v < 1) { h.dataset.align = "1"; h.style.setProperty("--al", String(v)); } else { delete h.dataset.align; h.style.removeProperty("--al"); }
+      }   // 分割で並んだときの中身の寄せ方（panes.js）
+    });
+    toParent({ t: "align?" });   // 分割で並んだときの寄せ方を親に聞く
+    const touched = () => toParent({ t: "focus" });
+    document.addEventListener("pointerdown", touched, true);
+    document.addEventListener("focusin", touched);
+    if (QMODE) { startQuestion(); return; }
+    const sid = new URLSearchParams(location.search).get("sid");
+    if (sid) select(sid); else connect();
+    return;
+  }
   const last = LS.get("sel", null);
   if (last && S.items.has(last)) select(last);
   else connect();
+  if (typeof initPanes === "function") initPanes();
 }
 
 boot();

@@ -23,6 +23,7 @@ HOME = Path.home()
 STEP_KEEP = 400          # 1つの会話で覚えておく段の数（古い段から捨てる）
 STEP_SHOW = 6            # 返す段の数
 LOG_SHOW = 4             # 返す作業ログの見出しの数
+ROWS_SHOW = 150          # 返す進捗管理表の行の数の上限
 BLOCK = 8_000_000
 
 _task_dir_re = re.compile(r"^(.*/work/(?:tasks|archive)/[^/]+)/(?:進捗管理表|作業ログ)\.md$")
@@ -36,6 +37,20 @@ _bash_task_re = re.compile(r"(?:>>?|tee(?:\s+-a)?)\s*[\"']?((?:~|/)[^\s\"']*/wor
 # 段にしない組み込みコマンド（設定の切り替えなどで、作業の流れではない）
 NOISE_CMDS = {"/model", "/login", "/logout", "/compact", "/clear", "/effort", "/config", "/fast", "/status", "/cost",
               "/usage", "/resume", "/mcp", "/permissions", "/help", "/doctor", "/rename", "/exit", "/theme", "/context"}
+
+
+_ADE_PREFIXES = ("[進捗]", "[図解]", "[分担")
+
+
+def _strip_ade_prefix(raw: str) -> str:
+    """claude-ade の入力欄のボタン（進捗・図解・分担）が発言の先頭に足した前置き（空行までの段落）を外す"""
+    s = (raw or "").lstrip()
+    while s.startswith(_ADE_PREFIXES):
+        head, sep, rest = s.partition("\n\n")
+        if not sep or not rest.strip():
+            return raw
+        s = rest.lstrip()
+    return s
 
 
 def _line1(text: str, n: int) -> str:
@@ -77,7 +92,7 @@ _states_lock = threading.Lock()
 
 
 def _new_step(e: dict) -> dict:
-    return {"ts": e.get("ts") or "", "end": e.get("ts") or "", "ask": _line1(e.get("text") or "", 80) or "（画像だけ）",
+    return {"ts": e.get("ts") or "", "end": e.get("ts") or "", "ask": _line1(_strip_ade_prefix(e.get("text") or ""), 80) or "（画像だけ）",
             "kind": e["k"], "from": e.get("from") or "", "tools": 0, "files": [], "uses": Counter(), "say": ""}
 
 
@@ -227,13 +242,20 @@ def _split_row(line: str) -> list[str]:
     return [c.strip() for c in s[1:-1].split("|")]
 
 
+def _phase_name(section: str) -> str:
+    """「2. 実施（子セッションに依頼）」→「実施（子セッションに依頼）」"""
+    return re.sub(r"^\d+[.．、]\s*", "", section).strip() or section
+
+
 def parse_wbs(path: Path) -> dict:
-    out: dict = {"overall": {}, "doing": [], "done": 0, "total": 0}
+    # phases: 作業の表ごと（見出し「## 1. 準備」など）の名前と済・全体の数。rows の phase はその添字
+    out: dict = {"overall": {}, "doing": [], "done": 0, "total": 0, "rows": [], "phases": []}
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return out
     section, state_col, in_overall = "", -1, False
+    what_col, owner_col = 1, -1
     for line in text.splitlines():
         if line.startswith("<!--"):
             break
@@ -251,6 +273,10 @@ def parse_wbs(path: Path) -> dict:
             continue
         if "状態" in cells and cells[0] == "#":
             state_col = cells.index("状態")
+            what_col = cells.index("作業") if "作業" in cells else 1
+            owner_col = cells.index("担当") if "担当" in cells else -1
+            if "作業" in cells:   # 相談事項などの表はフェーズにしない
+                out["phases"].append({"name": _phase_name(section), "done": 0, "total": 0})
             continue
         if state_col < 0 or len(cells) <= state_col or not _row_id_re.match(cells[0]):
             continue
@@ -258,10 +284,20 @@ def parse_wbs(path: Path) -> dict:
         if st in ("対象外",):
             continue
         out["total"] += 1
-        if st.startswith("済") or st == "見送り":
+        what = _line1(cells[what_col] if what_col < len(cells) else cells[1], 120)
+        owner = _line1(cells[owner_col], 20) if 0 <= owner_col < len(cells) else ""
+        ph = len(out["phases"]) - 1
+        finished = st.startswith("済") or st == "見送り"
+        if ph >= 0:
+            out["phases"][ph]["total"] += 1
+            if finished:
+                out["phases"][ph]["done"] += 1
+        if len(out["rows"]) < ROWS_SHOW:
+            out["rows"].append({"id": cells[0], "what": what, "state": st, "owner": owner if owner != "-" else "", "phase": ph})
+        if finished:
             out["done"] += 1
         elif st == "中":
-            out["doing"].append({"id": cells[0], "what": _line1(cells[1], 60)})
+            out["doing"].append({"id": cells[0], "what": what})
     return out
 
 
@@ -277,7 +313,7 @@ def parse_log(path: Path, n: int = LOG_SHOW) -> list[dict]:
         m = _log_head_re.match(line)
         if m:
             rows = ",".join(re.findall(r"\[([^\]]*)\]", m.group(2) or ""))
-            out.append({"time": m.group(1), "row": rows, "title": _line1(m.group(3), 70)})
+            out.append({"time": m.group(1), "row": rows, "title": _line1(m.group(3), 200)})
     return out[-n:]
 
 
@@ -295,6 +331,8 @@ def task_info(d: str) -> dict | None:
         "archived": "/work/archive/" in d,
         "overall": wbs["overall"],
         "doing": wbs["doing"],
+        "rows": wbs["rows"],
+        "phases": wbs["phases"],
         "done": wbs["done"],
         "total": wbs["total"],
         "log": parse_log(Path(d) / "作業ログ.md"),

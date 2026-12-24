@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>図解</title>
+<style>
+:root{--fg:#1f2329;--mut:#6b7280;--rule:#e5e7eb;--line:#eef0f3;--red-t:#a85454;--red:#e0a6a6;--red-bg:#fcf2f2}
+*{box-sizing:border-box}
+body{margin:0;background:#fafafa;color:var(--fg);font:16px/1.6 "Segoe UI Variable Text","Segoe UI","Yu Gothic UI","Meiryo","Noto Sans CJK JP",system-ui,sans-serif}
+main{max-width:760px;margin:0 auto;padding:48px 20px 64px}
+header{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:20px}
+h1{margin:0;font-size:24px;font-weight:600;letter-spacing:.02em}
+.sub{color:var(--mut);font-size:14px}
+.bar{display:flex;gap:8px;margin-bottom:14px}
+input{flex:1;font:inherit;font-size:15px;padding:9px 14px;border:1px solid var(--rule);border-radius:10px;background:#fff;outline:none}
+input:focus{border-color:#c5cdd8;box-shadow:0 0 0 3px rgba(110,125,150,.12)}
+button{font:inherit;font-size:14px;padding:0 14px;height:40px;border:1px solid var(--rule);border-radius:10px;background:#fff;color:var(--fg);cursor:pointer;white-space:nowrap}
+button:hover{background:#f3f4f6}
+button.danger{color:var(--red-t)}
+button.danger:hover{background:var(--red-bg);border-color:var(--red)}
+.list{display:flex;flex-direction:column;gap:8px}
+.item{display:flex;align-items:center;gap:12px;padding:6px 6px 6px 18px;background:#fff;border:1px solid var(--rule);border-radius:12px;box-shadow:0 1px 2px rgba(16,24,40,.04);transition:border-color .15s,opacity .2s}
+.item:hover{border-color:#cfd5dd}
+.item a{flex:1;min-width:0;display:flex;flex-direction:column;padding:8px 0;color:inherit;text-decoration:none}
+.item b{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.item small{color:var(--mut);font-size:13px}
+.item button{height:34px;border-color:transparent;color:var(--mut)}
+.item button:hover{color:var(--red-t);background:var(--red-bg)}
+.item.gone{opacity:0}
+.empty{padding:40px 0;text-align:center;color:var(--mut)}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);padding:10px 16px;border:1px solid var(--rule);border-radius:12px;background:#fff;box-shadow:0 10px 30px rgba(16,24,40,.08);font-size:14px;opacity:0;transition:opacity .2s;pointer-events:none}
+.toast.on{opacity:1}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>図解</h1><div class="sub" id="count"></div></div>
+    <button class="danger" id="clear">全部消す</button>
+  </header>
+  <div class="bar"><input id="q" type="search" placeholder="題名で絞り込む"></div>
+  <div class="list" id="list"></div>
+</main>
+<div class="toast" id="toast"></div>
+<script>
+const $ = s => document.querySelector(s);
+let items = [];
+const fmt = t => {
+  const d = new Date(t * 1000), p = n => String(n).padStart(2, '0');
+  return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(t._t); t._t = setTimeout(() => t.classList.remove('on'), 1800); }
+async function post(path, body) {
+  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+  return r.json();
+}
+function render() {
+  const q = $('#q').value.trim().toLowerCase();
+  const shown = items.filter(i => !q || i.title.toLowerCase().includes(q) || i.name.toLowerCase().includes(q));
+  $('#count').textContent = `${items.length} 件`;
+  $('#clear').disabled = !items.length;
+  $('#list').innerHTML = shown.length ? shown.map(i =>
+    `<div class="item" data-name="${esc(i.name)}"><a href="${encodeURIComponent(i.name)}" target="_blank"><b>${esc(i.title)}</b><small>${fmt(i.mtime)}・${esc(i.name)}</small></a><button title="消す">消す</button></div>`
+  ).join('') : (items.length ? '<div class="empty">一致なし</div>' : '');
+}
+async function load() {
+  try { items = await (await fetch('/api/list')).json(); render(); }
+  catch { $('#list').innerHTML = '<div class="empty">サーバーが止まっている。デスクトップのショートカットから開き直す</div>'; }
+}
+$('#list').addEventListener('click', async e => {
+  if (e.target.tagName !== 'BUTTON') return;
+  const row = e.target.closest('.item'), name = row.dataset.name;
+  row.classList.add('gone');
+  await post('/api/delete', { names: [name] });
+  items = items.filter(i => i.name !== name);
+  setTimeout(render, 180);
+  toast('消した');
+});
+$('#clear').addEventListener('click', async () => {
+  if (!confirm(`図解 ${items.length} 件を全部消す？`)) return;
+  const r = await post('/api/clear');
+  items = [];
+  render();
+  toast(`${r.deleted} 件消した`);
+});
+$('#q').addEventListener('input', render);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
+load();
+</script>
+</body>
+</html>

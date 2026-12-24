@@ -1,0 +1,31 @@
+/* サイドバーの「質問する」ボタンと、押すと開く質問の小窓（qwin.js）。小窓の中は質問モードの ADE（/?embed=1&q=1） */
+
+.q-btn {
+  display: flex; align-items: center; justify-content: center; flex: none; height: 34px; margin: 0 14px 10px; padding: 0;
+  border: 0; border-radius: 9px; background: var(--hover); color: var(--text); font-size: 13px; text-align: left;
+  transition: background .15s;
+}
+.q-btn:hover { background: var(--active); }
+.q-btn svg { flex: none; color: var(--muted); }
+.q-btn.on svg { color: var(--accent); }
+
+.qwin {
+  position: fixed; z-index: 18; display: flex; flex-direction: column; overflow: hidden;
+  width: 440px; height: 540px; min-width: 320px; min-height: 280px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px);
+  resize: both; background: var(--bg); border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow-lg);
+}
+.qwin[hidden] { display: none; }
+.qwin-head {
+  flex: none; display: flex; align-items: center; gap: 6px; height: 38px; padding: 0 6px 0 14px;
+  border-bottom: 1px solid var(--border); cursor: grab; user-select: none; touch-action: none;
+}
+.qwin.dragging .qwin-head { cursor: grabbing; }
+.qwin.dragging .qwin-frame { pointer-events: none; }
+.qwin-title { font-size: 13px; font-weight: 600; color: var(--strong); }
+.qwin-where { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--faint); }
+.qwin-head .icon-btn { width: 28px; height: 28px; color: var(--muted); }
+.qwin-head .icon-btn:hover { color: var(--strong); }
+.qwin-frame { flex: 1; min-height: 0; width: 100%; border: 0; background: var(--bg); }
+
+/* 小窓の中身（質問モード）: 窓の見出しがあるので会話の見出しは出さない */
+.qmode #head { display: none; }

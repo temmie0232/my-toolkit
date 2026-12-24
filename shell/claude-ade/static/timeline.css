@@ -1,7 +1,7 @@
 /* サイドバーのホバーで出すタイムライン（timeline.js）。色は app.css の変数を使う */
 .tl-pop {
-  position: fixed; z-index: 60; width: 400px;
-  max-height: min(78vh, 640px); overflow-y: auto; overscroll-behavior: contain;
+  position: fixed; z-index: 60; width: 480px;
+  max-height: min(88vh, 780px); overflow-y: auto; overscroll-behavior: contain;
   background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 10px;
   box-shadow: var(--shadow-lg); padding: 12px 14px 10px; font-size: 12.5px; line-height: 1.5;
   animation: tl-in .12s ease-out;
@@ -18,22 +18,6 @@
 .tl-sep { margin: 0 5px; color: var(--faint); }
 .tl-k { color: var(--muted); font-size: 11px; margin-right: 6px; }
 .tl-empty { color: var(--muted); padding: 6px 0 4px; }
-
-/* タスク（task-intake のフォルダ） */
-.tl-task { background: var(--widget); border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; }
-.tl-task-head { display: flex; align-items: baseline; gap: 6px; }
-.tl-task-no { flex: none; font-family: var(--mono); font-size: 11px; color: var(--accent); font-weight: 600; }
-.tl-task-name { flex: 1; min-width: 0; color: var(--strong); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tl-bar { height: 3px; border-radius: 2px; background: var(--border); margin: 6px 0 4px; overflow: hidden; }
-.tl-bar > span { display: block; height: 100%; background: var(--accent); border-radius: 2px; }
-.tl-task-meta { color: var(--muted); font-size: 11.5px; }
-.tl-task-now { margin-top: 3px; color: var(--text); }
-.tl-log-k { display: block; margin-top: 6px; }
-.tl-log { list-style: none; margin: 2px 0 0; padding: 0; }
-.tl-log li { display: flex; gap: 6px; align-items: baseline; padding: 1px 0; }
-.tl-log-time { flex: none; font-family: var(--mono); font-size: 11px; color: var(--faint); }
-.tl-log-row { flex: none; font-size: 10.5px; color: var(--muted); background: var(--badge-bg); border-radius: 4px; padding: 0 4px; }
-.tl-log-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* 流れ（チャット風。右＝自分の指示、左＝Claude の返答） */
 .tl-chat { display: flex; flex-direction: column; gap: 3px; }

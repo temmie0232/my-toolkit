@@ -13,6 +13,8 @@ const TK = {
   fold: LS.get("tasksFold", { stale: true, done: true }),   // 畳んでいる群
   timer: 0,
   busy: false,
+  urlEdit: "",                            // URL の入力欄を開いているタスク（T 番号）
+  urlDraft: "",                           // その入力欄の書きかけ（再描画で消えないように持つ）
 };
 const TK_REFRESH = 15000;   // 開いている間に取り直す間隔（ms）
 const TK_GROUPS = [
@@ -25,6 +27,8 @@ const TK_GROUPS = [
 const TK_ICON = {
   chat: `<svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v5a2.5 2.5 0 0 1-2.5 2.5H9l-3.5 3v-3h0A1.5 1.5 0 0 1 4 11.5z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M10 6v4M8 8h4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
   copy: `<svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><rect x="7" y="7" width="9" height="9" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M13 7V5.5A1.5 1.5 0 0 0 11.5 4h-6A1.5 1.5 0 0 0 4 5.5v6A1.5 1.5 0 0 0 5.5 13H7" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>`,
+  link: `<svg viewBox="0 0 20 20" width="13" height="13" aria-hidden="true"><path d="M8.5 11.5a3 3 0 0 0 4.2 0l2.6-2.6a3 3 0 0 0-4.2-4.2l-.9.9M11.5 8.5a3 3 0 0 0-4.2 0l-2.6 2.6a3 3 0 0 0 4.2 4.2l.9-.9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
+  x: `<svg viewBox="0 0 20 20" width="11" height="11" aria-hidden="true"><path d="M5.5 5.5l9 9M14.5 5.5l-9 9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>`,
   close: `<svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="M5 5l10 10M15 5 5 15" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`,
   twist: `<svg viewBox="0 0 20 20" width="12" height="12" aria-hidden="true"><path d="M7.5 5.5 12 10l-4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
 };
@@ -49,6 +53,8 @@ function tkEl() {
   el.querySelector(".tk-close").addEventListener("click", tkClose);
   el.addEventListener("click", tkClick);
   el.addEventListener("change", tkChange);
+  el.addEventListener("input", tkInput);
+  el.addEventListener("keydown", tkKey);
   TK.el = el;
   return el;
 }
@@ -68,7 +74,7 @@ async function tkOpen() {
   if (TK.data) tkRender();
   await tkLoad();
   clearInterval(TK.timer);
-  TK.timer = setInterval(() => { if (TK.open && !TK.busy && !el.contains(document.activeElement?.closest("select"))) tkLoad(); }, TK_REFRESH);
+  TK.timer = setInterval(() => { if (TK.open && !TK.busy && !el.contains(document.activeElement?.closest("select")) && !document.activeElement?.closest(".tk-urlform")) tkLoad(); }, TK_REFRESH);
   el.querySelector(".tk-close").focus({ preventScroll: true });
 }
 
@@ -100,6 +106,23 @@ function tkSessionChip(sid) {
   return `<button type="button" class="tk-sess ${cls}" data-sid="${esc(sid)}" title="この会話を開く"><span class="tk-sess-dot" aria-hidden="true"></span><span class="tk-sess-name">${esc(name)}</span></button>`;
 }
 
+// URL の見出し: ホスト名＋パス（長ければ切る）。全文は title に出す
+function tkUrlLabel(u) {
+  try {
+    const x = new URL(u);
+    const path = (x.pathname === "/" ? "" : x.pathname) + x.search;
+    return x.hostname.replace(/^www\./, "") + (path.length > 36 ? path.slice(0, 35) + "…" : path);
+  } catch { return u; }
+}
+
+function tkUrlsHTML(t) {
+  const chips = (t.urls || []).map((u) => `<span class="tk-url"><a class="tk-url-a" href="${esc(u)}" target="_blank" rel="noopener noreferrer" title="${esc(u)}">${TK_ICON.link}<span>${esc(tkUrlLabel(u))}</span></a><button type="button" class="tk-url-x" data-url="${esc(u)}" aria-label="この URL を外す" title="外す">${TK_ICON.x}</button></span>`).join("");
+  const form = TK.urlEdit === t.id
+    ? `<span class="tk-urlform"><input type="text" class="tk-url-in" inputmode="url" spellcheck="false" autocomplete="off" placeholder="https://…" aria-label="${esc(t.id)} に付ける URL" value="${esc(TK.urlDraft)}"><button type="button" class="tk-url-ok">追加</button><button type="button" class="tk-url-no">やめる</button></span>`
+    : `<button type="button" class="tk-url-add" title="このタスクに URL を付ける">${TK_ICON.link}<span>URL</span></button>`;
+  return `<div class="tk-urls">${chips}${form}</div>`;
+}
+
 function tkCardHTML(t) {
   const pct = t.total ? Math.round((t.done / t.total) * 100) : 0;
   const prog = t.total ? `<span class="tk-prog" title="進捗管理表 ${t.done} / ${t.total} 済"><span class="tk-bar"><span data-pct="${pct}"></span></span>${t.done}/${t.total}</span>` : "";
@@ -120,6 +143,7 @@ function tkCardHTML(t) {
     </div>
     ${sub ? `<div class="tk-now">${sub}</div>` : ""}
     ${logs ? `<ul class="tk-log">${logs}</ul>` : ""}
+    ${tkUrlsHTML(t)}
     <div class="tk-row3">
       <div class="tk-sessions">${(t.sessions || []).map(tkSessionChip).join("")}</div>
       <div class="tk-acts">
@@ -157,6 +181,11 @@ function tkRender() {
   body.scrollTop = top;
   // 進捗バーの幅は CSSOM で入れる（style 属性は CSP で弾かれる）
   for (const b of body.querySelectorAll(".tk-bar > span[data-pct]")) b.style.width = `${b.dataset.pct}%`;
+  if (TK.urlFocus) {
+    TK.urlFocus = false;
+    const inp = body.querySelector(".tk-url-in");
+    if (inp) { inp.focus({ preventScroll: false }); inp.setSelectionRange(inp.value.length, inp.value.length); }
+  }
 }
 
 function tkTask(id) { return (TK.data?.tasks || []).find((t) => t.id === id); }
@@ -200,6 +229,51 @@ async function tkSetState(t, state, sel) {
   }
 }
 
+function tkUrlOpen(t) {
+  TK.urlEdit = t.id;
+  TK.urlDraft = "";
+  TK.urlFocus = true;
+  tkRender();
+}
+
+function tkUrlCancel() {
+  TK.urlEdit = "";
+  TK.urlDraft = "";
+  tkRender();
+}
+
+async function tkUrlSubmit(t, card) {
+  const inp = card.querySelector(".tk-url-in");
+  const url = (inp ? inp.value : TK.urlDraft).trim();
+  if (!url) { tkUrlCancel(); return; }
+  TK.busy = true;
+  try {
+    await api("/api/task-url-add", { date: TK.data?.date || "", id: t.id, url });
+    TK.urlEdit = "";
+    TK.urlDraft = "";
+    toast(`${t.id} に URL を付けた`);
+    await tkLoad();
+  } catch (e) {
+    toast(e.message);
+    inp?.focus();
+  } finally {
+    TK.busy = false;
+  }
+}
+
+async function tkUrlRemove(t, url) {
+  TK.busy = true;
+  try {
+    await api("/api/task-url-remove", { date: TK.data?.date || "", id: t.id, url });
+    toast(`${t.id} から URL を外した`);
+    await tkLoad();
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    TK.busy = false;
+  }
+}
+
 function tkClick(e) {
   const chip = e.target.closest(".tk-chip");
   if (chip) {
@@ -226,6 +300,11 @@ function tkClick(e) {
   const t = card && tkTask(card.dataset.id);
   if (!t) return;
   if (e.target.closest(".tk-start")) { tkStart(t); return; }
+  if (e.target.closest(".tk-url-add")) { tkUrlOpen(t); return; }
+  if (e.target.closest(".tk-url-no")) { tkUrlCancel(); return; }
+  if (e.target.closest(".tk-url-ok")) { tkUrlSubmit(t, card); return; }
+  const ux = e.target.closest(".tk-url-x");
+  if (ux) { tkUrlRemove(t, ux.dataset.url); return; }
   if (e.target.closest(".tk-copy")) { copy(t.folder, "フォルダのパス"); return; }
 }
 
@@ -235,6 +314,19 @@ function tkChange(e) {
   const card = sel.closest(".tk-card");
   const t = card && tkTask(card.dataset.id);
   if (t) tkSetState(t, sel.value, sel);
+}
+
+function tkInput(e) {
+  if (e.target.closest(".tk-url-in")) TK.urlDraft = e.target.value;
+}
+
+function tkKey(e) {
+  const inp = e.target.closest(".tk-url-in");
+  if (!inp || e.isComposing) return;
+  const card = inp.closest(".tk-card");
+  const t = card && tkTask(card.dataset.id);
+  if (e.key === "Enter" && t) { e.preventDefault(); tkUrlSubmit(t, card); }
+  else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); tkUrlCancel(); }
 }
 
 (function tkInit() {

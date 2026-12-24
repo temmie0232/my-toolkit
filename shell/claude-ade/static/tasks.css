@@ -44,7 +44,6 @@
 .tk-card {
   border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px 9px; background: var(--bg);
   display: flex; flex-direction: column; gap: 4px; min-width: 0;
-  box-shadow: inset 3px 0 0 var(--tk-c, var(--faint));
 }
 .tk-card:hover { border-color: var(--input-border); }
 .tk-card.g-doing { --tk-c: var(--green); }
@@ -71,6 +70,40 @@
 .tk-log li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tk-log-time { font-family: var(--mono); font-size: 10.5px; color: var(--faint); margin-right: 5px; }
 .tk-log-row { font-size: 10.5px; background: var(--badge-bg); border-radius: 4px; padding: 0 4px; margin-right: 5px; }
+
+.tk-urls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 2px; min-width: 0; }
+.tk-url {
+  display: inline-flex; align-items: center; max-width: 100%; min-width: 0; font-size: 11.5px;
+  border: 1px solid var(--border); background: var(--widget); border-radius: 6px; overflow: hidden;
+}
+.tk-url:hover { border-color: var(--input-border); }
+.tk-url-a {
+  display: inline-flex; align-items: center; gap: 5px; min-width: 0; padding: 1px 6px 1px 7px;
+  color: var(--text); text-decoration: none;
+}
+.tk-url-a:hover { background: var(--hover); color: var(--strong); }
+.tk-url-a svg { flex: none; color: var(--accent); }
+.tk-url-a span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tk-url-x {
+  flex: none; display: inline-flex; align-items: center; padding: 0 5px; align-self: stretch; cursor: pointer;
+  border: 0; border-left: 1px solid var(--border); background: none; color: var(--faint);
+}
+.tk-url-x:hover { color: var(--text); background: var(--hover); }
+.tk-url-add, .tk-url-ok, .tk-url-no {
+  display: inline-flex; align-items: center; gap: 4px; font: inherit; font-size: 11.5px; cursor: pointer;
+  border: 1px dashed var(--input-border); background: none; color: var(--muted); border-radius: 6px; padding: 1px 7px;
+}
+.tk-url-add:hover, .tk-url-no:hover { color: var(--text); background: var(--hover); }
+.tk-url-ok { border-style: solid; border-color: color-mix(in srgb, var(--accent) 40%, transparent); background: var(--accent-weak); color: var(--strong); }
+.tk-urlform { display: inline-flex; align-items: center; gap: 4px; flex: 1; min-width: 220px; }
+.tk-url-in {
+  flex: 1; min-width: 0; font: inherit; font-size: 11.5px; color: var(--text); background: var(--bg);
+  border: 1px solid var(--input-border); border-radius: 6px; padding: 2px 7px;
+}
+.tk-url-in:focus { outline: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 55%, transparent); }
+.tk-url-add:focus-visible, .tk-url-ok:focus-visible, .tk-url-no:focus-visible, .tk-url-x:focus-visible, .tk-url-a:focus-visible {
+  outline: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 55%, transparent);
+}
 
 .tk-row3 { display: flex; align-items: center; gap: 8px; margin-top: 3px; min-width: 0; }
 .tk-sessions { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; gap: 4px; overflow: hidden; }

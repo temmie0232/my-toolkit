@@ -1,0 +1,65 @@
+/* 会話が緑になったときに、その行の右へ出す吹き出し（donenote.js）。チャットの部品は timeline.css のもの */
+.dn-pop {
+  --ty: 22px;
+  position: fixed; z-index: 61; width: 340px; box-sizing: border-box; cursor: pointer;
+  background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 10px;
+  box-shadow: var(--shadow-lg); padding: 6px 10px 10px 12px; font-size: 12.5px; line-height: 1.5;
+  animation: dn-in .16s ease-out;
+  transition: opacity .2s;   /* width は遷移させない（遷移中に高さを測ると置き場所がずれる）。広がる動きは .grow で出す */
+}
+.dn-pop[hidden] { display: none; }
+.dn-pop.out { opacity: 0; pointer-events: none; }
+/* 行の高さの真ん中を指す三角（左向き）。行から離れて置かれたときは出さない */
+.dn-pop::before {
+  content: ""; position: absolute; left: -5px; top: calc(var(--ty) - 4px); width: 8px; height: 8px;
+  background: var(--bg); border-left: 1px solid var(--border); border-bottom: 1px solid var(--border);
+  transform: rotate(45deg);
+}
+.dn-pop.notail::before { display: none; }
+
+/* 見出し（会話の名前と ×）。1行に縮めたときは、名前のあとに返答の頭が続く */
+.dn-head { display: flex; align-items: center; gap: 6px; min-height: 22px; margin-bottom: 4px; }
+.dn-name { flex: 1; min-width: 0; font-size: 11px; font-weight: 600; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dn-line { display: none; }
+.dn-x {
+  flex: none; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 6px; background: transparent;
+  color: var(--muted); font-size: 16px; line-height: 1; cursor: pointer; display: grid; place-items: center;
+}
+.dn-x:hover { background: var(--widget); color: var(--strong); }
+
+.dn-pop .tl-chat { gap: 6px; }
+/* 小さいときは一言（1行・長ければ「…」）。全文（.dn-full）は広げたときだけ */
+.dn-pop .tl-bub { max-width: 100%; }
+.dn-gist { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dn-pop .dn-full { display: none; }
+.dn-pop.open .dn-gist { display: none; }
+.dn-pop.open .dn-full { display: block; }
+
+/* 1行に縮めた状態（重なるとき） */
+.dn-pop.compact { padding: 3px 6px 3px 12px; }
+.dn-pop.compact .dn-head { margin-bottom: 0; }
+.dn-pop.compact .dn-name { flex: none; max-width: 110px; }
+.dn-pop.compact .dn-line { display: block; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dn-pop.compact .dn-body { display: none; }
+
+/* 全文を開いた状態 */
+/* 長いときは中身（.dn-body）だけをスクロールさせる（吹き出し自体を overflow にすると三角が切れる） */
+.dn-pop.open { width: 520px; cursor: default; }
+.dn-pop.open .dn-body { max-height: calc(min(72vh, 640px) - 48px); overflow-y: auto; overscroll-behavior: contain; }
+.dn-pop.open .dn-full { overflow: visible; -webkit-line-clamp: unset; white-space: pre-wrap; user-select: text; }
+.dn-pop.open .tl-msg.me, .dn-pop.open .tl-msg.ai { max-width: 100%; }
+/* 整形した全文（ADE のチャットと同じ Markdown）。段落・リストの間隔だけ吹き出し向けに詰める */
+.dn-pop.open .dn-full.rich { white-space: normal; line-height: 1.55; }
+.dn-pop .rich p { margin: 0 0 .5em; }
+.dn-pop .rich ul, .dn-pop .rich ol { margin: 0 0 .5em; padding-left: 1.3em; }
+.dn-pop .rich li { margin: .15em 0; }
+.dn-pop .rich h1, .dn-pop .rich h2, .dn-pop .rich h3, .dn-pop .rich h4 { margin: .7em 0 .3em; font-size: 1em; }
+.dn-pop .rich pre { margin: 0 0 .6em; }
+.dn-pop .rich pre code { padding: 8px 10px; font-size: 12px; }
+.dn-pop .rich pre .copy { display: none; }
+.dn-pop .rich table { font-size: 12px; }
+
+.dn-pop.grow { transform-origin: 0 var(--ty); animation: dn-grow .24s cubic-bezier(.2, .9, .3, 1.15); }
+@keyframes dn-in { from { opacity: 0; transform: translateX(-4px); } to { opacity: 1; transform: none; } }
+@keyframes dn-grow { from { opacity: .6; transform: scale(.72); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .dn-pop, .dn-pop.grow { animation: none; transition: none; } }
